@@ -239,6 +239,45 @@ def test_element_batched_atoms_and_continuous_playback() -> None:
     assert f"var RADII          = {json.dumps(va.IONIC_RADII)};" in ionic_javascript
 
 
+def test_shape_name_grouping_and_initial_visibility() -> None:
+    atoms = Atoms("H4", positions=[
+        [0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1],
+    ])
+    shapes = [
+        {"indices": [0, 1, 2, 3], "name": "Site type A", "color": "red"},
+        {"indices": [0, 1, 2, 3], "name": "Site type A", "color": "blue",
+         "visible": False},
+        {"indices": [0, 1, 2, 3], "color": "red", "label": "Ignored"},
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "shape-groups.html"
+        figure = va.view_atoms(
+            atoms, shapes=shapes, show_cell=False, save_html=str(path),
+        )
+        html = path.read_text()
+
+    for shape_index in (0, 1):
+        assert all(
+            trace.visible is False
+            for trace in figure.data
+            if trace.legendgroup == f"poly_{shape_index}"
+        )
+    assert all(
+        trace.visible is not False
+        for trace in figure.data
+        if trace.legendgroup == "poly_2"
+    )
+    assert html.count('id="va-poly-group-0"') == 1
+    assert html.count('id="va-poly-group-1"') == 1
+    assert '>Site type A</label>' in html
+    assert '>Shape 2</label>' in html
+    assert "Ignored" not in html
+    assert 'id="va-poly-group-0" checked' not in html
+    assert 'id="va-poly-group-1" checked' in html
+    assert "polyGroupVisible" in html
+    assert "polyColorVisible" not in html
+
+
 def test_optimized_paths() -> None:
     positions = np.array([[0, 0, 0], [0, 0, 0.6], [4, 0, 0], [4.9, 0, 0]])
     symbols = ["H", "H", "O", "O"]
@@ -518,5 +557,6 @@ def test_optimized_paths() -> None:
 
 if __name__ == "__main__":
     test_element_batched_atoms_and_continuous_playback()
+    test_shape_name_grouping_and_initial_visibility()
     test_optimized_paths()
     print("view_atoms checks passed")

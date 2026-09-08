@@ -42,7 +42,8 @@ Usage example
     view_atoms(
         atoms,
         style="ball-and-stick",
-        shapes=[{"indices": [0, 1, 2, 3], "color": "steelblue", "opacity": 0.35}],
+        shapes=[{"indices": [0, 1, 2, 3], "name": "Site type A",
+                 "color": "steelblue", "opacity": 0.35}],
         show_cell=True,
         show_grid=False,
         theme="dark",
@@ -67,6 +68,7 @@ import os
 import tempfile
 import webbrowser
 from functools import lru_cache
+from html import escape
 from types import MethodType
 from typing import Any, Literal
 
@@ -642,7 +644,7 @@ def _build_js(
     n_frames: int,
     theme: dict[str, str],
     elements_json: str,       # JSON array of element symbols present
-    shapes_meta_json: str,    # JSON array of {idx, color, label}
+    shapes_meta_json: str,    # JSON array of shape display/group metadata
     hidden_elements_json: str,# JSON array of initially-hidden element symbols
     style: str,
     eff_scale: float | dict[str, float],
@@ -664,9 +666,9 @@ def _build_js(
 
   // Visibility state: persists across frame changes
   // elemVisible[sym]    = true/false
-  // polyColorVisible[color] = true/false  (one entry per unique color)
+  // polyGroupVisible[group] = true/false
   var elemVisible = {{}};
-  var polyColorVisible = {{}};
+  var polyGroupVisible = {{}};
 
   // Initialise from Python hide_elements
   var ELEMENTS       = {elements_json};
@@ -682,9 +684,9 @@ def _build_js(
   ELEMENTS.forEach(function(sym) {{
     elemVisible[sym] = HIDDEN_INIT.indexOf(sym) === -1;
   }});
-  // One entry per unique color (all shapes of that color share visibility)
+  // One entry per named group. Any hidden member hides the whole group.
   SHAPES_META.forEach(function(s) {{
-    if (!(s.color in polyColorVisible)) polyColorVisible[s.color] = true;
+    if (!(s.group in polyGroupVisible)) polyGroupVisible[s.group] = s.visible;
   }});
 
   function dist3(a, b) {{
@@ -829,10 +831,10 @@ def _build_js(
       traces.push({{type:'mesh3d',x:shape.v.map(function(p){{return p[0];}}),y:shape.v.map(function(p){{return p[1];}}),
         z:shape.v.map(function(p){{return p[2];}}),i:fi,j:fj,k:fk,color:meta.color,opacity:meta.opacity,
         flatshading:true,hoverinfo:'none',showlegend:false,name:'poly_'+idx+'_face',legendgroup:'poly_'+idx,
-        visible:polyColorVisible[meta.color] !== false}});
+        visible:polyGroupVisible[meta.group] !== false}});
       traces.push(Object.assign(shapeEdges(shape),{{type:'scatter3d',mode:'lines',line:{{color:meta.color,width:3}},
         opacity:meta.edge_opacity,hoverinfo:'none',showlegend:false,name:'poly_'+idx+'_edge',legendgroup:'poly_'+idx,
-        visible:polyColorVisible[meta.color] !== false}}));
+        visible:polyGroupVisible[meta.group] !== false}}));
     }});
     if (frame.c) traces.push(Object.assign(cellCoordinates(frame.c),{{type:'scatter3d',mode:'lines',
       line:{{color:{json.dumps(theme["cell_color"])},width:2,dash:'dot'}},hoverinfo:'none',showlegend:false,name:'unit_cell'}}));
@@ -1043,13 +1045,11 @@ def _build_js(
     // ── apply current visibility state to gd.data ─────────────────────
     // We set visibility directly on gd.data traces by legendgroup name,
     // then call Plotly.restyle (cheap – no re-layout).
-    // Polyhedra are grouped by color: all shapes sharing a color are
-    // toggled together by their color's checkbox.
+    // Polyhedra are grouped by name.
     //
-    // SHAPES_META[i].color tells us which color each shape index belongs to,
-    // so we map legendgroup "poly_N" -> color -> polyColorVisible[color].
-    var polyIdxToColor = {{}};
-    SHAPES_META.forEach(function(s) {{ polyIdxToColor[s.idx] = s.color; }});
+    // Map legendgroup "poly_N" to its named group visibility state.
+    var polyIdxToGroup = {{}};
+    SHAPES_META.forEach(function(s) {{ polyIdxToGroup[s.idx] = s.group; }});
 
     function updateBonds() {{
       var bondIndex=gd.data.findIndex(function(tr){{return tr.legendgroup === 'bonds';}});
@@ -1073,8 +1073,8 @@ def _build_js(
         }} else if (lg.indexOf('poly_') === 0) {{
           // legendgroup is "poly_N" where N is the shape index
           var pidx = parseInt(lg.slice(5), 10);
-          var col  = polyIdxToColor[pidx];
-          vis = col === undefined ? true : (polyColorVisible[col] !== false);
+          var group = polyIdxToGroup[pidx];
+          vis = group === undefined ? true : (polyGroupVisible[group] !== false);
         }} else if (lg === 'bonds') {{
           var anyVisible = ELEMENTS.some(function(s) {{ return elemVisible[s]; }});
           vis = anyVisible;
@@ -1100,18 +1100,16 @@ def _build_js(
       }});
     }});
 
-    // ── polyhedron checkboxes (grouped by color) ──────────────────────────
-    // One checkbox per unique color; toggling hides/shows all shapes of that color.
-    var seenColors = {{}};
+    // ── polyhedron checkboxes (grouped by name) ───────────────────────────
+    var seenGroups = {{}};
     SHAPES_META.forEach(function(s) {{
-      if (seenColors[s.color]) return;
-      seenColors[s.color] = true;
-      var safeColor = s.color.replace(/[^a-zA-Z0-9]/g, '_');
-      var cb = document.getElementById('va-poly-color-' + safeColor);
+      if (seenGroups[s.group]) return;
+      seenGroups[s.group] = true;
+      var cb = document.getElementById('va-poly-group-' + s.group);
       if (!cb) return;
-      cb.checked = true;
+      cb.checked = polyGroupVisible[s.group];
       cb.addEventListener('change', function() {{
-        polyColorVisible[s.color] = cb.checked;
+        polyGroupVisible[s.group] = cb.checked;
         applyVisibility();
       }});
     }});
@@ -1451,7 +1449,7 @@ def _wrap_html(
     n_frames: int,
     elements: list[str],
     elements_colors: dict[str, str],
-    shapes_meta: list[dict],   # [{idx, color, label}]
+    shapes_meta: list[dict],
     hidden_elements: set[str],
 ) -> str:
     th = theme
@@ -1471,22 +1469,24 @@ def _wrap_html(
             f'{sym}</label>'
         )
 
-    # Polyhedron checkboxes — one per unique color
+    # Polyhedron checkboxes, one per named group
     poly_cbs = ""
-    seen_colors: dict[str, list[str]] = {}  # color -> list of labels
+    seen_groups: set[int] = set()
     for sm in shapes_meta:
-        seen_colors.setdefault(sm["color"], []).append(sm["label"])
-    for color, labels in seen_colors.items():
-        safe_color = "".join(c if c.isalnum() else "_" for c in color)
-        combined_label = " / ".join(labels)
+        group = sm["group"]
+        if group in seen_groups:
+            continue
+        seen_groups.add(group)
+        checked = "checked" if sm["visible"] else ""
+        color = sm["color"]
         poly_cbs += (
             f'<label style="display:inline-flex;align-items:center;gap:4px;'
             f'margin-right:10px;cursor:pointer;color:{th["cb_text"]};font-size:12px;">'
-            f'<input type="checkbox" id="va-poly-color-{safe_color}" checked '
+            f'<input type="checkbox" id="va-poly-group-{group}" {checked} '
             f'style="accent-color:{color};">'
             f'<span style="display:inline-block;width:10px;height:10px;'
             f'background:{color};opacity:0.7;margin-right:2px;"></span>'
-            f'{combined_label}</label>'
+            f'{escape(sm["name"])}</label>'
         )
 
     slider_html = ""
@@ -2030,7 +2030,10 @@ def view_atoms(
         - ``"color"``   (str, default ``"steelblue"``)
         - ``"opacity"`` (float, default ``0.35``)
         - ``"edge_opacity"`` (float, default ``1``; use ``0`` to hide edges)
-        - ``"label"``   (str, optional; shown in visibility checkbox)
+        - ``"name"``    (str, default ``"Shape N"``; equal names share one
+          visibility checkbox)
+        - ``"visible"`` (bool, default ``True``; any ``False`` member makes
+          its entire named group initially hidden)
     style : str
         ``'spacefill'`` (default) | ``'ball-and-stick'`` | ``'sticks'``
     show_cell : bool
@@ -2044,7 +2047,7 @@ def view_atoms(
         Hides their spheres and bonds permanently and fits the cell box to
         the remaining atoms. Shape indices and vertices are unchanged.
         Interactive checkboxes in the HTML toolbar allow toggling visibility
-        of the remaining elements and each polyhedron shape.
+        of the remaining elements and each named polyhedron group.
     save_png : str, optional
         File path for static PNG (requires kaleido + Chrome).
     save_dpi : float
@@ -2164,7 +2167,7 @@ def view_atoms(
     needs_compact = needs_html or in_jupyter
     if sphere_resolution is None:
         sphere_resolution = 8 if needs_compact else 14
-    elements_ordered, shapes_meta = [], []
+    elements_ordered = []
     if needs_compact:
         all_symbols_set = {
             symbol
@@ -2176,16 +2179,26 @@ def view_atoms(
             if symbol not in hidden_set
         ))
         elements_ordered = first_syms + sorted(all_symbols_set - set(first_syms))
-        shapes_meta = [
-            {
-                "idx": si,
-                "color": shape.get("color", "steelblue"),
-                "opacity": shape.get("opacity", 0.35),
-                "edge_opacity": shape.get("edge_opacity", 1.0),
-                "label": shape.get("label", f"Shape {si}"),
-            }
-            for si, shape in enumerate(shapes or [])
-        ]
+
+    group_ids: dict[str, int] = {}
+    group_visible: dict[int, bool] = {}
+    shapes_meta = []
+    for si, shape in enumerate(shapes or []):
+        name = str(shape.get("name", f"Shape {si}"))
+        group = group_ids.setdefault(name, len(group_ids))
+        group_visible[group] = (
+            group_visible.get(group, True) and bool(shape.get("visible", True))
+        )
+        shapes_meta.append({
+            "idx": si,
+            "group": group,
+            "name": name,
+            "color": shape.get("color", "steelblue"),
+            "opacity": shape.get("opacity", 0.35),
+            "edge_opacity": shape.get("edge_opacity", 1.0),
+        })
+    for shape_meta in shapes_meta:
+        shape_meta["visible"] = group_visible[shape_meta["group"]]
 
     # ── build per-frame traces ────────────────────────────────────────────
     positions_raw = first.get_positions()
@@ -2202,6 +2215,14 @@ def view_atoms(
         native_hover=not needs_compact,
         radius_table=radius_table,
     )
+    hidden_shapes = {
+        f"poly_{shape_meta['idx']}"
+        for shape_meta in shapes_meta
+        if not shape_meta["visible"]
+    }
+    for trace in first_traces:
+        if trace.legendgroup in hidden_shapes:
+            trace.visible = False
     frame_payloads = (
         [
             _frame_payload(
