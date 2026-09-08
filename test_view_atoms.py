@@ -293,6 +293,7 @@ def test_optimized_paths() -> None:
     ionic_figure = va.view_atoms(
         ionic_atoms, show_cell=False, radius_type="ionic",
     )
+    assert covalent_figure.layout.title.text.startswith("<b>LiO</b>")
     unit_x = va._unit_sphere_mesh(14)[0]
 
     def rendered_radius(figure, symbol):
@@ -314,7 +315,10 @@ def test_optimized_paths() -> None:
     )
     scaled_figure = va.view_atoms(
         ionic_atoms, show_cell=False, radius_type="ionic",
-        atom_scale={"Li": 0.2},
+        atom_scale={"Li": 0.2}, title="Custom <structure>",
+    )
+    assert scaled_figure.layout.title.text.startswith(
+        "<b>Custom &lt;structure&gt;</b>"
     )
     assert np.isclose(
         rendered_radius(scaled_figure, "Li"), va.IONIC_RADII["Li"] * 0.2,

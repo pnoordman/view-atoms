@@ -47,6 +47,7 @@ Usage example
         show_cell=True,
         show_grid=False,
         theme="dark",
+        title="Copper structure",
         hide_elements=["Cu"],
         save_html="cu.html",
         save_png="cu.png",
@@ -2009,6 +2010,7 @@ def view_atoms(
     save_aspect_ratio: tuple[float, float] | None = None,
     save_dpi: float = 200.0,
     radius_type: Literal["covalent", "ionic"] = "covalent",
+    title: str | None = None,
 ) -> go.Figure:
     """
     Visualise an ASE Atoms object (or a trajectory) interactively with Plotly.
@@ -2022,6 +2024,8 @@ def view_atoms(
         In browser/HTML: custom JS toolbar slider + play button.
         Note: trajectories cannot be combined with save_gif (single
         structure only) — a ValueError is raised if both are given.
+    title : str, optional
+        Display title. Defaults to the first frame's chemical formula.
     shapes : list of dict, optional
         Polyhedron overlays. Each dict:
 
@@ -2161,6 +2165,7 @@ def view_atoms(
     needs_html = bool(save_html or show_html)
     first    = frames_atoms[0]
     n_atoms  = len(first)
+    display_title = first.get_chemical_formula() if title is None else str(title)
     centre   = first.get_positions().mean(axis=0)
     eff_scale = 0.0 if style == "sticks" else atom_scale
 
@@ -2268,7 +2273,7 @@ def view_atoms(
         uirevision="view_atoms",
         margin={"l": 0, "r": 0, "t": 40, "b": 0},
         title={
-            "text":  (f"<b>{first.get_chemical_formula()}</b>"
+            "text":  (f"<b>{escape(display_title)}</b>"
                       f"  \u00b7  {n_atoms} atoms"
                       + (f"  \u00b7  {n_frames} frames" if n_frames > 1 else "")),
             "font":  {"color": th["title_color"], "size": 18, "family": "monospace"},
@@ -2319,11 +2324,11 @@ def view_atoms(
         try:
             assert export_geometry is not None
             crop, render_width, render_height = export_geometry
-            title = (f"{first.get_chemical_formula()} - {n_atoms} atoms"
-                     + (f" - {n_frames} frames" if n_frames > 1 else ""))
+            export_title = (f"{display_title} - {n_atoms} atoms"
+                            + (f" - {n_frames} frames" if n_frames > 1 else ""))
             _save_vector_pdf(
                 first_traces, save_pdf, crop, render_width, render_height,
-                th, camera_dict, show_grid, title,
+                th, camera_dict, show_grid, export_title,
             )
             print(f"PDF saved -> {save_pdf}")
         except Exception as exc:
