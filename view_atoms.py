@@ -371,7 +371,7 @@ def _cell_box_trace(
         zs += [corners[i,2], corners[j,2], None]
     return go.Scatter3d(x=xs, y=ys, z=zs, mode="lines",
                         line={"color": color, "width": 2, "dash": "dot"},
-                        hoverinfo="none", showlegend=False, name="unit_cell")
+                        hoverinfo="skip", showlegend=False, name="unit_cell")
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +421,7 @@ def _build_frame_traces(
     hide_elements: set[str],
     native_hover: bool = True,
     radius_table: dict[str, float] | None = None,
+    shapes_meta: list[dict] | None = None,
 ) -> list[go.BaseTraceType]:
     """
     Build all traces for one frame.
@@ -429,8 +430,7 @@ def _build_frame_traces(
       - Atom batches:        name = "atoms_{sym}", legendgroup = "elem_{sym}"
       - Atom hit targets:    name = "click_targets_{sym}", same legendgroup
       - bonds:               name = "bonds",         legendgroup = "bonds"
-      - Polyhedron faces:    name = "poly_{shape_idx}_face"
-      - Polyhedron edges:    name = "poly_{shape_idx}_edge"
+      - Polyhedra:           batched by group and identical visual style
       - Unit cell:           name = "unit_cell"
     """
     draw_spheres = style in ("ball-and-stick", "spacefill")
@@ -467,6 +467,10 @@ def _build_frame_traces(
             offsets = (
                 np.arange(len(indices), dtype=ui.dtype) * vertices_per_atom
             )[:, None]
+            if not native_hover:
+                xs = xs.astype(np.float32)
+                ys = ys.astype(np.float32)
+                zs = zs.astype(np.float32)
             hover = (
                 {
                     "customdata": np.repeat(
@@ -486,9 +490,9 @@ def _build_frame_traces(
             )
             traces.append(go.Mesh3d(
                 x=xs, y=ys, z=zs,
-                i=(ui[None, :] + offsets).ravel(),
-                j=(uj[None, :] + offsets).ravel(),
-                k=(uk[None, :] + offsets).ravel(),
+                i=(ui[None, :] + offsets).ravel().astype(np.uint32),
+                j=(uj[None, :] + offsets).ravel().astype(np.uint32),
+                k=(uk[None, :] + offsets).ravel().astype(np.uint32),
                 color=_cpk_colour(sym), opacity=1.0, flatshading=False,
                 lighting={"diffuse": 0.8, "specular": 0.4, "roughness": 0.5,
                           "ambient": 0.4, "fresnel": 0.2},
@@ -540,12 +544,15 @@ def _build_frame_traces(
         traces.append(go.Scatter3d(
             x=bx, y=by, z=bz, mode="lines",
             line={"color": "#888888", "width": 4},
-            hoverinfo="none", showlegend=False,
+            hoverinfo="skip", showlegend=False,
             name="bonds", legendgroup="bonds",
         ))
 
     # ── polyhedron overlays ───────────────────────────────────────────────
+    shape_batches: dict[int, dict[str, Any]] = {}
     for shape_idx, shape in enumerate(shapes or []):
+        meta = shapes_meta[shape_idx] if shapes_meta is not None else None
+        batch_id = meta["batch"] if meta is not None else shape_idx
         indices = shape["indices"]
         color   = shape.get("color", "steelblue")
         opacity = shape.get("opacity", 0.35)
@@ -554,36 +561,58 @@ def _build_frame_traces(
         faces = ([tuple(f) for f in raw_faces] if raw_faces is not None
                  else _convex_hull_faces(pos, indices))
         verts = pos[indices]
-        fi = [f[0] for f in faces]
-        fj = [f[1] for f in faces]
-        fk = [f[2] for f in faces]
-
-        traces.append(go.Mesh3d(
-            x=verts[:,0], y=verts[:,1], z=verts[:,2],
-            i=fi, j=fj, k=fk,
-            color=color, opacity=opacity, flatshading=True,
-            hoverinfo="none", showlegend=False,
-            name=f"poly_{shape_idx}_face",
-            legendgroup=f"poly_{shape_idx}",
-        ))
+        batch = shape_batches.setdefault(batch_id, {
+            "id": batch_id,
+            "group": meta["group"] if meta is not None else shape_idx,
+            "color": color,
+            "opacity": opacity,
+            "edge_opacity": edge_opacity,
+            "visible": meta["visible"] if meta is not None else True,
+            "x": [], "y": [], "z": [], "i": [], "j": [], "k": [],
+            "ex": [], "ey": [], "ez": [],
+        })
+        offset = len(batch["x"])
+        batch["x"].extend(verts[:, 0])
+        batch["y"].extend(verts[:, 1])
+        batch["z"].extend(verts[:, 2])
+        batch["i"].extend(offset + f[0] for f in faces)
+        batch["j"].extend(offset + f[1] for f in faces)
+        batch["k"].extend(offset + f[2] for f in faces)
 
         seen: set[tuple[int,int]] = set()
-        ex, ey, ez = [], [], []
-        for a, b, c in zip(fi, fj, fk):
+        for a, b, c in faces:
             for p, q in [(a,b),(b,c),(a,c)]:
                 e = (min(p,q), max(p,q))
                 if e not in seen:
                     seen.add(e)
-                    ex += [verts[p,0], verts[q,0], None]
-                    ey += [verts[p,1], verts[q,1], None]
-                    ez += [verts[p,2], verts[q,2], None]
+                    batch["ex"] += [verts[p,0], verts[q,0], None]
+                    batch["ey"] += [verts[p,1], verts[q,1], None]
+                    batch["ez"] += [verts[p,2], verts[q,2], None]
+
+    for batch in shape_batches.values():
+        batched = shapes_meta is not None
+        name = (f"poly_batch_{batch['id']}" if batched
+                else f"poly_{batch['id']}")
+        legendgroup = (f"poly_group_{batch['group']}" if batched
+                       else f"poly_{batch['id']}")
+        coordinate_dtype = np.float32 if batched else float
+        traces.append(go.Mesh3d(
+            x=np.asarray(batch["x"], dtype=coordinate_dtype),
+            y=np.asarray(batch["y"], dtype=coordinate_dtype),
+            z=np.asarray(batch["z"], dtype=coordinate_dtype),
+            i=np.asarray(batch["i"], dtype=np.uint32),
+            j=np.asarray(batch["j"], dtype=np.uint32),
+            k=np.asarray(batch["k"], dtype=np.uint32),
+            color=batch["color"], opacity=batch["opacity"], flatshading=True,
+            hoverinfo="skip", showlegend=False, visible=batch["visible"],
+            name=f"{name}_face", legendgroup=legendgroup,
+        ))
         traces.append(go.Scatter3d(
-            x=ex, y=ey, z=ez, mode="lines",
-            line={"color": color, "width": 3},
-            opacity=edge_opacity,
-            hoverinfo="none", showlegend=False,
-            name=f"poly_{shape_idx}_edge",
-            legendgroup=f"poly_{shape_idx}",
+            x=batch["ex"], y=batch["ey"], z=batch["ez"], mode="lines",
+            line={"color": batch["color"], "width": 3},
+            opacity=batch["edge_opacity"],
+            hoverinfo="skip", showlegend=False, visible=batch["visible"],
+            name=f"{name}_edge", legendgroup=legendgroup,
         ))
 
     # ── unit cell ─────────────────────────────────────────────────────────
@@ -718,7 +747,8 @@ def _build_js(
         i.push(a,b); j.push(b,d); k.push(c,c);
       }}
     }}
-    return {{x:x,y:y,z:z,i:i,j:j,k:k}};
+    return {{x:new Float32Array(x),y:new Float32Array(y),z:new Float32Array(z),
+      i:new Uint32Array(i),j:new Uint32Array(j),k:new Uint32Array(k)}};
   }}
   var UNIT_SPHERE = unitSphere();
 
@@ -726,7 +756,8 @@ def _build_js(
   function batchTopology(count) {{
     if (BATCH_TOPOLOGY[count]) return BATCH_TOPOLOGY[count];
     var faces=UNIT_SPHERE.i.length, vertices=UNIT_SPHERE.x.length;
-    var i=new Array(count*faces), j=new Array(count*faces), k=new Array(count*faces);
+    var i=new Uint32Array(count*faces), j=new Uint32Array(count*faces),
+      k=new Uint32Array(count*faces);
     for (var atom=0; atom<count; atom++) {{
       var faceOffset=atom*faces, vertexOffset=atom*vertices;
       for (var face=0; face<faces; face++) {{
@@ -741,7 +772,7 @@ def _build_js(
 
   function sphereBatch(positions, indices, radius) {{
     var vertices=UNIT_SPHERE.x.length, total=indices.length*vertices;
-    var x=new Array(total), y=new Array(total), z=new Array(total);
+    var x=new Float32Array(total), y=new Float32Array(total), z=new Float32Array(total);
     for (var atom=0; atom<indices.length; atom++) {{
       var p=positions[indices[atom]], offset=atom*vertices;
       for (var vertex=0; vertex<vertices; vertex++) {{
@@ -826,21 +857,37 @@ def _build_js(
       return elemVisible[symbols[pair[0]]] !== false && elemVisible[symbols[pair[1]]] !== false;
     }});
     if (STYLE !== 'spacefill') traces.push(Object.assign(lineCoordinates(visibleBonds,positions),
-      {{type:'scatter3d',mode:'lines',line:{{color:'#888888',width:4}},hoverinfo:'none',showlegend:false,
+      {{type:'scatter3d',mode:'lines',line:{{color:'#888888',width:4}},hoverinfo:'skip',showlegend:false,
         name:'bonds',legendgroup:'bonds',visible:ELEMENTS.some(function(s){{return elemVisible[s];}})}}));
+    var shapeBatches={{}};
     frame.h.forEach(function(shape,idx) {{
-      var meta=SHAPES_META[idx], fi=shape.f.map(function(f){{return f[0];}}),
-        fj=shape.f.map(function(f){{return f[1];}}), fk=shape.f.map(function(f){{return f[2];}});
-      traces.push({{type:'mesh3d',x:shape.v.map(function(p){{return p[0];}}),y:shape.v.map(function(p){{return p[1];}}),
-        z:shape.v.map(function(p){{return p[2];}}),i:fi,j:fj,k:fk,color:meta.color,opacity:meta.opacity,
-        flatshading:true,hoverinfo:'none',showlegend:false,name:'poly_'+idx+'_face',legendgroup:'poly_'+idx,
+      var meta=SHAPES_META[idx], batch=shapeBatches[meta.batch];
+      if (!batch) batch=shapeBatches[meta.batch]={{style:meta,x:[],y:[],z:[],i:[],j:[],k:[],
+        ex:[],ey:[],ez:[]}};
+      var offset=batch.x.length;
+      shape.v.forEach(function(p) {{ batch.x.push(p[0]); batch.y.push(p[1]); batch.z.push(p[2]); }});
+      shape.f.forEach(function(f) {{
+        batch.i.push(offset+f[0]); batch.j.push(offset+f[1]); batch.k.push(offset+f[2]);
+      }});
+      var edges=shapeEdges(shape);
+      batch.ex.push.apply(batch.ex,edges.x);
+      batch.ey.push.apply(batch.ey,edges.y);
+      batch.ez.push.apply(batch.ez,edges.z);
+    }});
+    Object.keys(shapeBatches).forEach(function(batchId) {{
+      var batch=shapeBatches[batchId], meta=batch.style, legendgroup='poly_group_'+meta.group;
+      traces.push({{type:'mesh3d',x:new Float32Array(batch.x),y:new Float32Array(batch.y),
+        z:new Float32Array(batch.z),i:new Uint32Array(batch.i),j:new Uint32Array(batch.j),
+        k:new Uint32Array(batch.k),color:meta.color,opacity:meta.opacity,
+        flatshading:true,hoverinfo:'skip',showlegend:false,name:'poly_batch_'+batchId+'_face',
+        legendgroup:legendgroup,visible:polyGroupVisible[meta.group] !== false}});
+      traces.push({{type:'scatter3d',x:batch.ex,y:batch.ey,z:batch.ez,mode:'lines',
+        line:{{color:meta.color,width:3}},opacity:meta.edge_opacity,hoverinfo:'skip',showlegend:false,
+        name:'poly_batch_'+batchId+'_edge',legendgroup:legendgroup,
         visible:polyGroupVisible[meta.group] !== false}});
-      traces.push(Object.assign(shapeEdges(shape),{{type:'scatter3d',mode:'lines',line:{{color:meta.color,width:3}},
-        opacity:meta.edge_opacity,hoverinfo:'none',showlegend:false,name:'poly_'+idx+'_edge',legendgroup:'poly_'+idx,
-        visible:polyGroupVisible[meta.group] !== false}}));
     }});
     if (frame.c) traces.push(Object.assign(cellCoordinates(frame.c),{{type:'scatter3d',mode:'lines',
-      line:{{color:{json.dumps(theme["cell_color"])},width:2,dash:'dot'}},hoverinfo:'none',showlegend:false,name:'unit_cell'}}));
+      line:{{color:{json.dumps(theme["cell_color"])},width:2,dash:'dot'}},hoverinfo:'skip',showlegend:false,name:'unit_cell'}}));
     return traces;
   }}
 
@@ -1050,10 +1097,6 @@ def _build_js(
     // We set visibility directly on gd.data traces by legendgroup name,
     // then call Plotly.restyle (cheap – no re-layout).
     // Polyhedra are grouped by name.
-    //
-    // Map legendgroup "poly_N" to its named group visibility state.
-    var polyIdxToGroup = {{}};
-    SHAPES_META.forEach(function(s) {{ polyIdxToGroup[s.idx] = s.group; }});
 
     function updateBonds() {{
       var bondIndex=gd.data.findIndex(function(tr){{return tr.legendgroup === 'bonds';}});
@@ -1074,11 +1117,9 @@ def _build_js(
         if (lg.indexOf('elem_') === 0) {{
           var sym = lg.slice(5);
           vis = elemVisible[sym] !== false;
-        }} else if (lg.indexOf('poly_') === 0) {{
-          // legendgroup is "poly_N" where N is the shape index
-          var pidx = parseInt(lg.slice(5), 10);
-          var group = polyIdxToGroup[pidx];
-          vis = group === undefined ? true : (polyGroupVisible[group] !== false);
+        }} else if (lg.indexOf('poly_group_') === 0) {{
+          var group = parseInt(lg.slice(11), 10);
+          vis = polyGroupVisible[group] !== false;
         }} else if (lg === 'bonds') {{
           var anyVisible = ELEMENTS.some(function(s) {{ return elemVisible[s]; }});
           vis = anyVisible;
@@ -1091,6 +1132,15 @@ def _build_js(
       if (indices.length)
         Plotly.restyle(gd, {{'visible': indices.map(function(i){{ return updates[i]; }})}}, indices);
       updateBonds();
+    }}
+
+    function applyPolyVisibility(group) {{
+      var legendgroup='poly_group_'+group, indices=[];
+      gd.data.forEach(function(trace,index) {{
+        if (trace.legendgroup === legendgroup) indices.push(index);
+      }});
+      if (indices.length)
+        Plotly.restyle(gd,{{visible:indices.map(function(){{return polyGroupVisible[group];}})}},indices);
     }}
 
     // ── element checkboxes ───────────────────────────────────────────────
@@ -1114,7 +1164,7 @@ def _build_js(
       cb.checked = polyGroupVisible[s.group];
       cb.addEventListener('change', function() {{
         polyGroupVisible[s.group] = cb.checked;
-        applyVisibility();
+        applyPolyVisibility(s.group);
       }});
     }});
 
@@ -2216,6 +2266,17 @@ def view_atoms(
         })
     for shape_meta in shapes_meta:
         shape_meta["visible"] = group_visible[shape_meta["group"]]
+    last_style_key = None
+    batch_id = -1
+    for shape_meta in shapes_meta:
+        style_key = (
+            shape_meta["group"], shape_meta["color"], shape_meta["opacity"],
+            shape_meta["edge_opacity"],
+        )
+        if style_key != last_style_key:
+            batch_id += 1
+            last_style_key = style_key
+        shape_meta["batch"] = batch_id
 
     # ── build per-frame traces ────────────────────────────────────────────
     positions_raw = first.get_positions()
@@ -2231,6 +2292,7 @@ def view_atoms(
         hide_elements=hidden_set,
         native_hover=not needs_compact,
         radius_table=radius_table,
+        shapes_meta=shapes_meta if needs_compact else None,
     )
     hidden_shapes = {
         f"poly_{shape_meta['idx']}"

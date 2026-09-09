@@ -245,8 +245,10 @@ def test_shape_name_grouping_and_initial_visibility() -> None:
     ])
     shapes = [
         {"indices": [0, 1, 2, 3], "name": "Site type A", "color": "red"},
+        {"indices": [0, 1, 2, 3], "name": "Site type A", "color": "red"},
         {"indices": [0, 1, 2, 3], "name": "Site type A", "color": "blue",
          "visible": False},
+        {"indices": [0, 1, 2, 3], "name": "Site type A", "color": "red"},
         {"indices": [0, 1, 2, 3], "color": "red", "label": "Ignored"},
     ]
     with tempfile.TemporaryDirectory() as directory:
@@ -256,26 +258,38 @@ def test_shape_name_grouping_and_initial_visibility() -> None:
         )
         html = path.read_text()
 
-    for shape_index in (0, 1):
-        assert all(
-            trace.visible is False
-            for trace in figure.data
-            if trace.legendgroup == f"poly_{shape_index}"
-        )
-    assert all(
-        trace.visible is not False
-        for trace in figure.data
-        if trace.legendgroup == "poly_2"
-    )
+    site_traces = [
+        trace for trace in figure.data
+        if trace.legendgroup == "poly_group_0"
+    ]
+    other_traces = [
+        trace for trace in figure.data
+        if trace.legendgroup == "poly_group_1"
+    ]
+    assert len(site_traces) == 6
+    assert len(other_traces) == 2
+    assert all(trace.visible is False for trace in site_traces)
+    assert all(trace.visible is not False for trace in other_traces)
+    site_faces = [
+        trace for trace in site_traces
+        if trace.type == "mesh3d"
+    ]
+    assert [trace.color for trace in site_faces] == ["red", "blue", "red"]
+    assert [len(trace.x) for trace in site_faces] == [8, 4, 4]
+    assert np.asarray(site_faces[0].x).dtype == np.float32
+    assert np.asarray(site_faces[0].i).dtype == np.uint32
+    atom_mesh = next(trace for trace in figure.data if trace.name == "atoms_H")
+    assert np.asarray(atom_mesh.x).dtype == np.float32
     assert html.count('id="va-poly-group-0"') == 1
     assert html.count('id="va-poly-group-1"') == 1
     assert '>Site type A</label>' in html
-    assert '>Shape 2</label>' in html
+    assert '>Shape 4</label>' in html
     assert "Ignored" not in html
     assert 'id="va-poly-group-0" checked' not in html
     assert 'id="va-poly-group-1" checked' in html
     assert "polyGroupVisible" in html
     assert "polyColorVisible" not in html
+    assert "function applyPolyVisibility(group)" in html
 
 
 def test_measurements_can_be_disabled() -> None:
