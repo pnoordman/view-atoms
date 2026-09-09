@@ -652,6 +652,7 @@ def _build_js(
     sphere_resolution: int,
     centre_json: str,
     radius_table: dict[str, float] | None = None,
+    enable_measurements: bool = True,
 ) -> str:
     radii_json = json.dumps(
         COVALENT_RADII if radius_table is None else radius_table,
@@ -682,6 +683,7 @@ def _build_js(
   var RADII          = {radii_json};
   var COLORS         = {json.dumps(CPK_COLOURS)};
   var DEFAULT_RADIUS = {DEFAULT_RADIUS};
+  var ENABLE_MEASUREMENTS = {json.dumps(enable_measurements)};
   ELEMENTS.forEach(function(sym) {{
     elemVisible[sym] = HIDDEN_INIT.indexOf(sym) === -1;
   }});
@@ -1020,8 +1022,9 @@ def _build_js(
     var root = gd.closest ? gd.closest('#va-root') : null;
     var statusEl = root ? root.querySelector('#va-status') : null;
     var clearBtn = root ? root.querySelector('#va-clear') : null;
-    if (touchMode && statusEl) statusEl.textContent = 'Tap an atom to start measuring';
-    if (!statusEl && gd.parentElement) {{
+    if (ENABLE_MEASUREMENTS && touchMode && statusEl)
+      statusEl.textContent = 'Tap an atom to start measuring';
+    if (ENABLE_MEASUREMENTS && !statusEl && gd.parentElement) {{
       gd.parentElement.style.position = 'relative';
       var panel = document.createElement('div');
       panel.style.cssText = 'position:absolute;left:8px;top:8px;z-index:1000;display:flex;'
@@ -1219,7 +1222,7 @@ def _build_js(
       var ev = (data && data.event) ? data.event : null;
       var selecting = selectAtPointerDown || !!(ev && ev.shiftKey);
       selectAtPointerDown = false;
-      if (!selecting) return;
+      if (!ENABLE_MEASUREMENTS || !selecting) return;
       var atom = atomFromEvent(data);
       if (atom === null) return;
       if (firstAtom === null) {{
@@ -1452,6 +1455,7 @@ def _wrap_html(
     elements_colors: dict[str, str],
     shapes_meta: list[dict],
     hidden_elements: set[str],
+    enable_measurements: bool = True,
 ) -> str:
     th = theme
 
@@ -1520,6 +1524,15 @@ def _wrap_html(
             + "</div>"
         )
 
+    measurement_toolbar = ""
+    if enable_measurements:
+        measurement_toolbar = """
+  <div id="va-toolbar">
+    <span id="va-status">Shift+click an atom to start measuring</span>
+    <span id="va-hint">Shift+click &#8594; select &#8195; Shift+click again &#8594; measure</span>
+    <button id="va-clear">Clear measurements</button>
+  </div>"""
+
     return f"""<!DOCTYPE html>
 <html>
 <head>
@@ -1565,11 +1578,7 @@ def _wrap_html(
 </head>
 <body>
 <div id="va-root">
-  <div id="va-toolbar">
-    <span id="va-status">Shift+click an atom to start measuring</span>
-    <span id="va-hint">Shift+click &#8594; select &#8195; Shift+click again &#8594; measure</span>
-    <button id="va-clear">Clear measurements</button>
-  </div>
+  {measurement_toolbar}
   {visibility_row}
   {slider_html}
   <div id="va-plot-wrap">{plotly_div}</div>
@@ -2011,6 +2020,7 @@ def view_atoms(
     save_dpi: float = 200.0,
     radius_type: Literal["covalent", "ionic"] = "covalent",
     title: str | None = None,
+    enable_measurements: bool = True,
 ) -> go.Figure:
     """
     Visualise an ASE Atoms object (or a trajectory) interactively with Plotly.
@@ -2052,6 +2062,8 @@ def view_atoms(
         the remaining atoms. Shape indices and vertices are unchanged.
         Interactive checkboxes in the HTML toolbar allow toggling visibility
         of the remaining elements and each named polyhedron group.
+    enable_measurements : bool
+        Enable atom distance measurements and their toolbar (default True).
     save_png : str, optional
         File path for static PNG (requires kaleido + Chrome).
     save_dpi : float
@@ -2357,6 +2369,7 @@ def view_atoms(
             sphere_resolution=sphere_resolution,
             centre_json=json.dumps(centre.tolist(), **compact),
             radius_table=radius_table,
+            enable_measurements=enable_measurements,
         )
 
     if needs_html:
@@ -2372,6 +2385,7 @@ def view_atoms(
                 n_frames=n_frames,
                 elements=elements_ordered, elements_colors=elem_colors,
                 shapes_meta=shapes_meta, hidden_elements=hidden_set,
+                enable_measurements=enable_measurements,
             )
 
         html_str = _render_html()

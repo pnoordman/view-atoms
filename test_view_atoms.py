@@ -278,6 +278,24 @@ def test_shape_name_grouping_and_initial_visibility() -> None:
     assert "polyColorVisible" not in html
 
 
+def test_measurements_can_be_disabled() -> None:
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1]])
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "no-measurements.html"
+        figure = va.view_atoms(
+            atoms, show_cell=False, save_html=str(path),
+            enable_measurements=False,
+        )
+        html = path.read_text()
+
+    assert '<div id="va-toolbar">' not in html
+    assert "var ENABLE_MEASUREMENTS = false;" in html
+    assert "if (!ENABLE_MEASUREMENTS || !selecting) return;" in html
+    assert "var ENABLE_MEASUREMENTS = false;" in figure.to_html(
+        full_html=False, include_plotlyjs=False,
+    )
+
+
 def test_optimized_paths() -> None:
     positions = np.array([[0, 0, 0], [0, 0, 0.6], [4, 0, 0], [4.9, 0, 0]])
     symbols = ["H", "H", "O", "O"]
@@ -562,5 +580,6 @@ def test_optimized_paths() -> None:
 if __name__ == "__main__":
     test_element_batched_atoms_and_continuous_playback()
     test_shape_name_grouping_and_initial_visibility()
+    test_measurements_can_be_disabled()
     test_optimized_paths()
     print("view_atoms checks passed")
