@@ -1,7 +1,7 @@
 """
 view_atoms.py
 =============
-Interactive 3D visualiser for ASE Atoms objects, built on Plotly.
+Interactive 3D visualiser for ASE Atoms, with GPU playback and Plotly exports.
 
 Features
 --------
@@ -20,8 +20,7 @@ Features
 - Shift+click (or tap on a touchscreen) two atoms to measure
   distance (line + label persist; "Clear measurements" button removes all)
 - Trajectory support: pass a list of Atoms objects.
-    HTML: custom JS slider + play/pause button in toolbar.
-    Jupyter: native Plotly animation (slider + play/pause embedded in figure).
+    HTML and Jupyter: shared GPU viewer with slider and play/pause controls.
     Camera rotation, pan, and zoom remain interactive during playback.
 - Export to self-contained HTML (interactive, fills the page) and/or
   PNG (static, single frame) and/or a rotating GIF (camera orbits the
@@ -70,6 +69,7 @@ import tempfile
 import webbrowser
 from functools import lru_cache
 from html import escape
+from pathlib import Path
 from types import MethodType
 from typing import Any, Literal
 
@@ -125,6 +125,11 @@ COVALENT_RADII: dict[str, float] = {
     "Hg": 1.32, "Tl": 1.45, "Pb": 1.46, "Bi": 1.48, "U":  1.96,
 }
 DEFAULT_RADIUS = 1.20
+_ATOM_LIGHTING = {
+    "diffuse": 0.8, "specular": 0.4, "roughness": 0.5,
+    "ambient": 0.4, "fresnel": 0.2,
+}
+_ATOM_LIGHT_POSITION = {"x": 100, "y": 200, "z": 150}
 
 # Representative ion radii in Angstroms for oxide structures. Ion radius
 # depends on oxidation state and coordination number, so the choices used for
@@ -258,6 +263,33 @@ def _sphere_mesh(
     """Return (x,y,z, i,j,k) arrays for a triangulated sphere mesh."""
     xs, ys, zs, ii, jj, kk = _unit_sphere_mesh(n)
     return cx + r * xs, cy + r * ys, cz + r * zs, ii, jj, kk
+
+
+@lru_cache(maxsize=16)
+def _viewer_sphere_mesh(n: int) -> dict:
+    """Share Plotly's mesh and sine-weighted vertex normals with the GPU viewer."""
+    x, y, z, i, j, k = _unit_sphere_mesh(n)
+    positions = np.column_stack((x, y, z))
+    faces = np.column_stack((i, j, k))
+    normals = np.zeros_like(positions)
+    for corner in range(3):
+        current = positions[faces[:, corner]]
+        previous = positions[faces[:, (corner - 1) % 3]] - current
+        following = positions[faces[:, (corner + 1) % 3]] - current
+        product = np.sum(previous ** 2, axis=1) * np.sum(following ** 2, axis=1)
+        valid = product > 1e-12
+        contribution = np.zeros_like(current)
+        contribution[valid] = (
+            np.cross(following[valid], previous[valid])
+            / np.sqrt(product[valid, None])
+        )
+        np.add.at(normals, faces[:, corner], contribution)
+    lengths = np.linalg.norm(normals, axis=1)
+    valid = lengths ** 2 > 1e-12
+    normals[valid] /= lengths[valid, None]
+    normals[~valid] = 0
+    return {"positions": positions.ravel().tolist(),
+            "indices": faces.ravel().tolist(), "normals": normals.ravel().tolist()}
 
 
 # ---------------------------------------------------------------------------
@@ -494,9 +526,8 @@ def _build_frame_traces(
                 j=(uj[None, :] + offsets).ravel().astype(np.uint32),
                 k=(uk[None, :] + offsets).ravel().astype(np.uint32),
                 color=_cpk_colour(sym), opacity=1.0, flatshading=False,
-                lighting={"diffuse": 0.8, "specular": 0.4, "roughness": 0.5,
-                          "ambient": 0.4, "fresnel": 0.2},
-                lightposition={"x": 100, "y": 200, "z": 150},
+                lighting=_ATOM_LIGHTING,
+                lightposition=_ATOM_LIGHT_POSITION,
                 name=f"atoms_{sym}", legendgroup=f"elem_{sym}",
                 showlegend=False,
                 **hover,
@@ -667,1026 +698,171 @@ def _frame_payload(
 
 
 # ---------------------------------------------------------------------------
-# JavaScript for the HTML viewer
+# Offline GPU viewer and notebook display
 # ---------------------------------------------------------------------------
-def _build_js(
-    frames_json: str,
-    n_frames: int,
-    theme: dict[str, str],
-    elements_json: str,       # JSON array of element symbols present
-    shapes_meta_json: str,    # JSON array of shape display/group metadata
-    hidden_elements_json: str,# JSON array of initially-hidden element symbols
-    style: str,
-    eff_scale: float | dict[str, float],
-    sphere_resolution: int,
-    centre_json: str,
-    radius_table: dict[str, float] | None = None,
-    enable_measurements: bool = True,
-) -> str:
-    radii_json = json.dumps(
-        COVALENT_RADII if radius_table is None else radius_table,
+@lru_cache(maxsize=1)
+def _viewer_bundle() -> str:
+    """The checked-in bundle keeps HTML exports offline and dependency-free."""
+    return Path(__file__).with_name("view_atoms.bundle.js").read_text(encoding="utf-8")
+
+
+def _viewer_html(config: dict, *, full_html: bool = True,
+                 default_width="100%", default_height="100%",
+                 div_id: str | None = None, post_script=None, **_ignored) -> str:
+    """Render a standalone document, or an isolated notebook iframe."""
+    th = config["themes"][config["theme"]]
+    root_id = div_id or "va-root"
+    variables = ";".join(
+        f"--{key.replace('_', '-')}:{value}" for key, value in th.items()
     )
-    return f"""
-<script>
-(function() {{
-  var FRAMES   = {frames_json};
-  var N_FRAMES = {n_frames};
-  var currentFrame = 0;
-  var playing  = false;
-  var playTimer = null;
-
-  // Visibility state: persists across frame changes
-  // elemVisible[sym]    = true/false
-  // polyGroupVisible[group] = true/false
-  var elemVisible = {{}};
-  var polyGroupVisible = {{}};
-
-  // Initialise from Python hide_elements
-  var ELEMENTS       = {elements_json};
-  var HIDDEN_INIT    = {hidden_elements_json};
-  var SHAPES_META    = {shapes_meta_json};
-  var STYLE          = {json.dumps(style)};
-  var ATOM_SCALE     = {json.dumps(eff_scale)};
-  var SPHERE_N       = {sphere_resolution};
-  var CENTRE         = {centre_json};
-  var RADII          = {radii_json};
-  var COLORS         = {json.dumps(CPK_COLOURS)};
-  var DEFAULT_RADIUS = {DEFAULT_RADIUS};
-  var ENABLE_MEASUREMENTS = {json.dumps(enable_measurements)};
-  ELEMENTS.forEach(function(sym) {{
-    elemVisible[sym] = HIDDEN_INIT.indexOf(sym) === -1;
-  }});
-  // One entry per named group. Any hidden member hides the whole group.
-  SHAPES_META.forEach(function(s) {{
-    if (!(s.group in polyGroupVisible)) polyGroupVisible[s.group] = s.visible;
-  }});
-
-  function dist3(a, b) {{
-    var dx=a[0]-b[0], dy=a[1]-b[1], dz=a[2]-b[2];
-    return Math.sqrt(dx*dx+dy*dy+dz*dz);
-  }}
-
-  var firstAtom = null;
-  var measurements = [];
-
-  function unitSphere() {{
-    var x=[], y=[], z=[], i=[], j=[], k=[];
-    var denominator=Math.max(1,SPHERE_N-1);
-    for (var row=0; row<SPHERE_N; row++) {{
-      var theta = 2*Math.PI*row/denominator;
-      for (var col=0; col<SPHERE_N; col++) {{
-        var phi = Math.PI*col/denominator;
-        x.push(Math.sin(phi)*Math.cos(theta));
-        y.push(Math.sin(phi)*Math.sin(theta));
-        z.push(Math.cos(phi));
-      }}
-    }}
-    for (var row=0; row<SPHERE_N-1; row++) {{
-      for (var col=0; col<SPHERE_N-1; col++) {{
-        var a=row*SPHERE_N+col, b=a+1, c=a+SPHERE_N, d=c+1;
-        i.push(a,b); j.push(b,d); k.push(c,c);
-      }}
-    }}
-    return {{x:new Float32Array(x),y:new Float32Array(y),z:new Float32Array(z),
-      i:new Uint32Array(i),j:new Uint32Array(j),k:new Uint32Array(k)}};
-  }}
-  var UNIT_SPHERE = unitSphere();
-
-  var BATCH_TOPOLOGY = {{}};
-  function batchTopology(count) {{
-    if (BATCH_TOPOLOGY[count]) return BATCH_TOPOLOGY[count];
-    var faces=UNIT_SPHERE.i.length, vertices=UNIT_SPHERE.x.length;
-    var i=new Uint32Array(count*faces), j=new Uint32Array(count*faces),
-      k=new Uint32Array(count*faces);
-    for (var atom=0; atom<count; atom++) {{
-      var faceOffset=atom*faces, vertexOffset=atom*vertices;
-      for (var face=0; face<faces; face++) {{
-        var out=faceOffset+face;
-        i[out]=UNIT_SPHERE.i[face]+vertexOffset;
-        j[out]=UNIT_SPHERE.j[face]+vertexOffset;
-        k[out]=UNIT_SPHERE.k[face]+vertexOffset;
-      }}
-    }}
-    return BATCH_TOPOLOGY[count]={{i:i,j:j,k:k}};
-  }}
-
-  function sphereBatch(positions, indices, radius) {{
-    var vertices=UNIT_SPHERE.x.length, total=indices.length*vertices;
-    var x=new Float32Array(total), y=new Float32Array(total), z=new Float32Array(total);
-    for (var atom=0; atom<indices.length; atom++) {{
-      var p=positions[indices[atom]], offset=atom*vertices;
-      for (var vertex=0; vertex<vertices; vertex++) {{
-        var out=offset+vertex;
-        x[out]=p[0]+radius*UNIT_SPHERE.x[vertex];
-        y[out]=p[1]+radius*UNIT_SPHERE.y[vertex];
-        z[out]=p[2]+radius*UNIT_SPHERE.z[vertex];
-      }}
-    }}
-    var topology=batchTopology(indices.length);
-    return {{x:x,y:y,z:z,i:topology.i,j:topology.j,k:topology.k}};
-  }}
-
-  function lineCoordinates(pairs, positions) {{
-    var x=[], y=[], z=[];
-    pairs.forEach(function(pair) {{
-      var a=positions[pair[0]], b=positions[pair[1]];
-      x.push(a[0],b[0],null); y.push(a[1],b[1],null); z.push(a[2],b[2],null);
-    }});
-    return {{x:x,y:y,z:z}};
-  }}
-
-  function cellCoordinates(box) {{
-    if (!box) return {{x:[],y:[],z:[]}};
-    var cell=box.v, o=box.o.map(function(v,i){{return v-CENTRE[i];}}),
-      a=cell[0], b=cell[1], c=cell[2];
-    function add() {{
-      var p=o.slice();
-      for (var n=0;n<arguments.length;n++) for (var q=0;q<3;q++) p[q]+=arguments[n][q];
-      return p;
-    }}
-    var corners=[o,add(a),add(b),add(c),add(a,b),add(a,c),add(b,c),add(a,b,c)];
-    return lineCoordinates([[0,1],[0,2],[0,3],[1,4],[1,5],[2,4],[2,6],
-      [3,5],[3,6],[4,7],[5,7],[6,7]], corners);
-  }}
-
-  function shapeEdges(shape) {{
-    var seen={{}}, pairs=[];
-    shape.f.forEach(function(face) {{
-      [[face[0],face[1]],[face[1],face[2]],[face[0],face[2]]].forEach(function(pair) {{
-        var a=Math.min(pair[0],pair[1]), b=Math.max(pair[0],pair[1]), key=a+','+b;
-        if (!seen[key]) {{ seen[key]=true; pairs.push([a,b]); }}
-      }});
-    }});
-    return lineCoordinates(pairs, shape.v);
-  }}
-
-  function frameTraces(frame) {{
-    var traces=[], positions=frame.p, symbols=frame.s;
-    var groups={{}};
-    symbols.forEach(function(sym,idx) {{
-      (groups[sym] || (groups[sym]=[])).push(idx);
-    }});
-    if (STYLE !== 'sticks') ELEMENTS.forEach(function(sym) {{
-      var indices=groups[sym];
-      if (!indices || !indices.length) return;
-      var scale=typeof ATOM_SCALE === 'number' ? ATOM_SCALE : (ATOM_SCALE[sym] ?? 0.4);
-      var radius=(RADII[sym] || DEFAULT_RADIUS)*scale;
-      traces.push(Object.assign(sphereBatch(positions,indices,radius),
-        {{type:'mesh3d',color:COLORS[sym] || '#FF69B4',opacity:1,flatshading:false,
-          lighting:{{diffuse:0.8,specular:0.4,roughness:0.5,ambient:0.4,fresnel:0.2}},
-          lightposition:{{x:100,y:200,z:150}},hoverinfo:'none',
-          name:'atoms_'+sym,legendgroup:'elem_'+sym,
-          visible:elemVisible[sym] !== false,showlegend:false}}));
-    }});
-    ELEMENTS.forEach(function(sym) {{
-      var indices=groups[sym];
-      if (!indices || !indices.length) return;
-      var scale=typeof ATOM_SCALE === 'number' ? ATOM_SCALE : (ATOM_SCALE[sym] ?? 0.4);
-      var x=[],y=[],z=[];
-      indices.forEach(function(idx) {{
-        var p=positions[idx];
-        x.push(p[0]); y.push(p[1]); z.push(p[2]);
-      }});
-      traces.push({{type:'scatter3d',x:x,y:y,z:z,mode:'markers',
-        marker:{{size:Math.max((RADII[sym]||DEFAULT_RADIUS)*Math.max(scale,0.25)*70,12),
-          color:'rgba(0,0,0,0.01)',opacity:0.01}},hoverinfo:'none',showlegend:false,
-        name:'click_targets_'+sym,legendgroup:'elem_'+sym,
-        visible:elemVisible[sym] !== false}});
-    }});
-    var visibleBonds=frame.b.filter(function(pair) {{
-      return elemVisible[symbols[pair[0]]] !== false && elemVisible[symbols[pair[1]]] !== false;
-    }});
-    if (STYLE !== 'spacefill') traces.push(Object.assign(lineCoordinates(visibleBonds,positions),
-      {{type:'scatter3d',mode:'lines',line:{{color:'#888888',width:4}},hoverinfo:'skip',showlegend:false,
-        name:'bonds',legendgroup:'bonds',visible:ELEMENTS.some(function(s){{return elemVisible[s];}})}}));
-    var shapeBatches={{}};
-    frame.h.forEach(function(shape,idx) {{
-      var meta=SHAPES_META[idx], batch=shapeBatches[meta.batch];
-      if (!batch) batch=shapeBatches[meta.batch]={{style:meta,x:[],y:[],z:[],i:[],j:[],k:[],
-        ex:[],ey:[],ez:[]}};
-      var offset=batch.x.length;
-      shape.v.forEach(function(p) {{ batch.x.push(p[0]); batch.y.push(p[1]); batch.z.push(p[2]); }});
-      shape.f.forEach(function(f) {{
-        batch.i.push(offset+f[0]); batch.j.push(offset+f[1]); batch.k.push(offset+f[2]);
-      }});
-      var edges=shapeEdges(shape);
-      batch.ex.push.apply(batch.ex,edges.x);
-      batch.ey.push.apply(batch.ey,edges.y);
-      batch.ez.push.apply(batch.ez,edges.z);
-    }});
-    Object.keys(shapeBatches).forEach(function(batchId) {{
-      var batch=shapeBatches[batchId], meta=batch.style, legendgroup='poly_group_'+meta.group;
-      traces.push({{type:'mesh3d',x:new Float32Array(batch.x),y:new Float32Array(batch.y),
-        z:new Float32Array(batch.z),i:new Uint32Array(batch.i),j:new Uint32Array(batch.j),
-        k:new Uint32Array(batch.k),color:meta.color,opacity:meta.opacity,
-        flatshading:true,hoverinfo:'skip',showlegend:false,name:'poly_batch_'+batchId+'_face',
-        legendgroup:legendgroup,visible:polyGroupVisible[meta.group] !== false}});
-      traces.push({{type:'scatter3d',x:batch.ex,y:batch.ey,z:batch.ez,mode:'lines',
-        line:{{color:meta.color,width:3}},opacity:meta.edge_opacity,hoverinfo:'skip',showlegend:false,
-        name:'poly_batch_'+batchId+'_edge',legendgroup:legendgroup,
-        visible:polyGroupVisible[meta.group] !== false}});
-    }});
-    if (frame.c) traces.push(Object.assign(cellCoordinates(frame.c),{{type:'scatter3d',mode:'lines',
-      line:{{color:{json.dumps(theme["cell_color"])},width:2,dash:'dot'}},hoverinfo:'skip',showlegend:false,name:'unit_cell'}}));
-    return traces;
-  }}
-
-  function init() {{
-    var plots = document.querySelectorAll('.js-plotly-plot');
-    if (!plots.length) {{ setTimeout(init, 200); return; }}
-    var gd = document.getElementById('{{plot_id}}') || plots[0];
-    if (gd.__viewAtomsReady) return;
-    gd.__viewAtomsReady = true;
-    var touchMode = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-    var selectAtPointerDown = false;
-    var touchPoints = {{}}, pinchDistance = null, pinching = false;
-    function currentPinchDistance() {{
-      var points=Object.values(touchPoints);
-      return points.length < 2 ? null
-        : Math.hypot(points[0].x-points[1].x,points[0].y-points[1].y);
-    }}
-    gd.addEventListener('pointerdown', function(ev) {{
-      selectAtPointerDown = !!ev.shiftKey || ev.pointerType === 'touch';
-      if (ev.pointerType !== 'touch') return;
-      touchPoints[ev.pointerId]={{x:ev.clientX,y:ev.clientY}};
-      pinchDistance=currentPinchDistance();
-      if (pinchDistance !== null) {{
-        pinching=true; selectAtPointerDown=false;
-        ev.preventDefault(); ev.stopImmediatePropagation();
-      }}
-    }}, true);
-
-    function resizePlot() {{ try {{ Plotly.Plots.resize(gd); }} catch(e) {{}} }}
-    window.addEventListener('resize', resizePlot);
-    setTimeout(resizePlot, 50); setTimeout(resizePlot, 300);
-
-    // Plotly cancels its internal 3-D drag whenever trace data redraws. While
-    // playing, keep the same camera controls independent of those redraws.
-    var cameraDrag=null, queuedCamera=null, cameraRaf=null;
-    function liveCamera() {{
-      try {{ return gd._fullLayout.scene._scene.getCamera(); }} catch(e) {{}}
-      return gd.layout.scene.camera || {{}};
-    }}
-    function copyCamera(camera) {{
-      return JSON.parse(JSON.stringify(camera || {{}}));
-    }}
-    function normalise(v) {{
-      var length=Math.hypot(v.x,v.y,v.z) || 1;
-      return {{x:v.x/length,y:v.y/length,z:v.z/length}};
-    }}
-    function cross(a,b) {{
-      return {{x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x}};
-    }}
-    function queueCamera(camera) {{
-      queuedCamera=camera;
-      gd.layout.scene.camera=camera;
-      if (cameraRaf !== null) return;
-      cameraRaf=requestAnimationFrame(function() {{
-        cameraRaf=null;
-        var next=queuedCamera; queuedCamera=null;
-        Plotly.relayout(gd,{{'scene.camera':next}});
-      }});
-    }}
-    function isScenePointer(ev) {{
-      return ev.target && String(ev.target.tagName).toLowerCase() === 'canvas';
-    }}
-    gd.addEventListener('pointerdown', function(ev) {{
-      if (!playing || ev.shiftKey || ev.button !== 0 || !isScenePointer(ev)) return;
-      var dragmode=gd._fullLayout.scene.dragmode;
-      if (dragmode === false) return;
-      var camera=copyCamera(liveCamera());
-      camera.eye=camera.eye || {{x:1.25,y:1.25,z:1.25}};
-      camera.center=camera.center || {{x:0,y:0,z:0}};
-      camera.up=camera.up || {{x:0,y:0,z:1}};
-      cameraDrag={{x:ev.clientX,y:ev.clientY,camera:camera,pointerId:ev.pointerId,
-        dragmode:dragmode || 'orbit'}};
-      ev.preventDefault(); ev.stopImmediatePropagation();
-    }},true);
-    window.addEventListener('pointermove', function(ev) {{
-      if (ev.pointerType === 'touch' && touchPoints[ev.pointerId]) {{
-        touchPoints[ev.pointerId]={{x:ev.clientX,y:ev.clientY}};
-        var distance=currentPinchDistance();
-        if (pinching) {{
-          if (distance !== null && pinchDistance) {{
-            var pinchCamera=copyCamera(liveCamera());
-            var pinchEye=pinchCamera.eye || {{x:1.25,y:1.25,z:1.25}};
-            var pinchCenter=pinchCamera.center || {{x:0,y:0,z:0}};
-            var factor=Math.max(0.5,Math.min(2,pinchDistance/distance));
-            pinchCamera.eye={{x:pinchCenter.x+(pinchEye.x-pinchCenter.x)*factor,
-              y:pinchCenter.y+(pinchEye.y-pinchCenter.y)*factor,
-              z:pinchCenter.z+(pinchEye.z-pinchCenter.z)*factor}};
-            pinchCamera.center=pinchCenter;
-            queueCamera(pinchCamera);
-          }}
-          pinchDistance=distance;
-          ev.preventDefault(); ev.stopImmediatePropagation();
-          return;
-        }}
-      }}
-      if (!cameraDrag || ev.pointerId !== cameraDrag.pointerId) return;
-      var dx=ev.clientX-cameraDrag.x, dy=ev.clientY-cameraDrag.y;
-      cameraDrag.x=ev.clientX; cameraDrag.y=ev.clientY;
-      var camera=cameraDrag.camera, eye=camera.eye, center=camera.center;
-      var vx=eye.x-center.x, vy=eye.y-center.y, vz=eye.z-center.z;
-      var distance=Math.hypot(vx,vy,vz) || 1;
-      var dragmode=cameraDrag.dragmode;
-      if (dragmode === 'pan') {{
-        var view=normalise({{x:-vx,y:-vy,z:-vz}});
-        var right=cross(view,camera.up);
-        if (Math.hypot(right.x,right.y,right.z) < 1e-9)
-          right=cross(view,{{x:0,y:1,z:0}});
-        right=normalise(right);
-        var screenUp=normalise(cross(right,view));
-        var scale=distance*0.0025;
-        var tx=(-dx*right.x+dy*screenUp.x)*scale;
-        var ty=(-dx*right.y+dy*screenUp.y)*scale;
-        var tz=(-dx*right.z+dy*screenUp.z)*scale;
-        camera.eye={{x:eye.x+tx,y:eye.y+ty,z:eye.z+tz}};
-        camera.center={{x:center.x+tx,y:center.y+ty,z:center.z+tz}};
-      }} else if (dragmode === 'zoom') {{
-        var factor=Math.exp(dy*0.01);
-        camera.eye={{x:center.x+vx*factor,y:center.y+vy*factor,z:center.z+vz*factor}};
-      }} else {{
-        var az=Math.atan2(vx,vy)+dx*0.008;
-        var el=Math.asin(Math.max(-1,Math.min(1,vz/distance)));
-        if (dragmode !== 'turntable') el+=dy*0.008;
-        el=Math.max(-Math.PI/2+0.01,Math.min(Math.PI/2-0.01,el));
-        var horizontal=distance*Math.cos(el);
-        camera.eye={{x:center.x+horizontal*Math.sin(az),
-          y:center.y+horizontal*Math.cos(az),z:center.z+distance*Math.sin(el)}};
-      }}
-      queueCamera(camera);
-      ev.preventDefault(); ev.stopImmediatePropagation();
-    }},true);
-    function stopCameraDrag(ev) {{
-      var wasPinching=pinching;
-      if (ev && ev.pointerType === 'touch') delete touchPoints[ev.pointerId];
-      if (Object.keys(touchPoints).length < 2) pinchDistance=null;
-      if (!Object.keys(touchPoints).length) pinching=false;
-      if (cameraDrag && (!ev || ev.pointerId === cameraDrag.pointerId)) cameraDrag=null;
-      if (wasPinching && ev) {{ ev.preventDefault(); ev.stopImmediatePropagation(); }}
-    }}
-    window.addEventListener('pointerup',stopCameraDrag,true);
-    window.addEventListener('pointercancel',stopCameraDrag,true);
-    gd.addEventListener('wheel',function(ev) {{
-      if (!playing || !isScenePointer(ev)) return;
-      var camera=copyCamera(liveCamera());
-      var eye=camera.eye || {{x:1.25,y:1.25,z:1.25}};
-      var center=camera.center || {{x:0,y:0,z:0}};
-      var factor=Math.exp(ev.deltaY*0.001);
-      camera.eye={{x:center.x+(eye.x-center.x)*factor,
-        y:center.y+(eye.y-center.y)*factor,z:center.z+(eye.z-center.z)*factor}};
-      camera.center=center;
-      queueCamera(camera);
-      ev.preventDefault(); ev.stopImmediatePropagation();
-    }},true);
-
-    // ── camera annotation ────────────────────────────────────────────────
-    var camThrottle = null;
-    function updateCamAnnotation() {{
-      if (camThrottle) return;
-      camThrottle = requestAnimationFrame(function() {{
-        camThrottle = null;
-        try {{
-          var camera = gd._fullLayout.scene._scene.getCamera();
-          var eye=camera.eye, center=camera.center || {{x:0,y:0,z:0}};
-          var ex=eye.x-center.x, ey=eye.y-center.y, ez=eye.z-center.z;
-          var d = Math.sqrt(ex*ex+ey*ey+ez*ez);
-          var el = Math.asin(Math.max(-1,Math.min(1,ez/d)))*180/Math.PI;
-          var az = Math.atan2(ex,ey)*180/Math.PI;
-          var txt = 'Az\u202f'+az.toFixed(1)+'\u00b0\u2002El\u202f'+el.toFixed(1)
-                  + '\u00b0\u2002|\u2002eye ('
-                  + eye.x.toFixed(3)+', '+eye.y.toFixed(3)+', '+eye.z.toFixed(3)+')';
-          var nodes = gd.querySelectorAll('.annotation-text-g text');
-          if (nodes.length) nodes[0].textContent = txt;
-        }} catch(e) {{}}
-      }});
-    }}
-    gd.on('plotly_relayout', updateCamAnnotation);
-    gd.on('plotly_afterplot', updateCamAnnotation);
-
-    // ── status bar ───────────────────────────────────────────────────────
-    var root = gd.closest ? gd.closest('#va-root') : null;
-    var statusEl = root ? root.querySelector('#va-status') : null;
-    var clearBtn = root ? root.querySelector('#va-clear') : null;
-    if (ENABLE_MEASUREMENTS && touchMode && statusEl)
-      statusEl.textContent = 'Tap an atom to start measuring';
-    if (ENABLE_MEASUREMENTS && !statusEl && gd.parentElement) {{
-      gd.parentElement.style.position = 'relative';
-      var panel = document.createElement('div');
-      panel.style.cssText = 'position:absolute;left:8px;top:8px;z-index:1000;display:flex;'
-        +'align-items:center;gap:10px;padding:5px 8px;border-radius:4px;font:11px monospace;'
-        +'pointer-events:auto;background:{theme["toolbar_bg"]};color:{theme["status_color"]};'
-        +'border:1px solid {theme["toolbar_border"]}';
-      statusEl = document.createElement('span');
-      statusEl.textContent = 'Shift+click an atom to start measuring';
-      clearBtn = document.createElement('button');
-      clearBtn.textContent = 'Clear measurements';
-      clearBtn.style.cssText = 'padding:3px 8px;font:11px monospace;cursor:pointer;border-radius:4px;'
-        +'background:{theme["hover_bg"]};color:{theme["accent"]};border:1px solid {theme["accent"]}';
-      panel.appendChild(statusEl); panel.appendChild(clearBtn);
-      gd.parentElement.appendChild(panel);
-    }}
-    function setStatus(msg, color) {{
-      if (!statusEl) return;
-      statusEl.textContent = msg;
-      statusEl.style.color = color || '{theme["status_color"]}';
-    }}
-
-    // ── apply current visibility state to gd.data ─────────────────────
-    // We set visibility directly on gd.data traces by legendgroup name,
-    // then call Plotly.restyle (cheap – no re-layout).
-    // Polyhedra are grouped by name.
-
-    function updateBonds() {{
-      var bondIndex=gd.data.findIndex(function(tr){{return tr.legendgroup === 'bonds';}});
-      if (bondIndex < 0) return;
-      var frame=FRAMES[currentFrame];
-      var pairs=frame.b.filter(function(pair) {{
-        return elemVisible[frame.s[pair[0]]] !== false && elemVisible[frame.s[pair[1]]] !== false;
-      }});
-      var lines=lineCoordinates(pairs,frame.p);
-      Plotly.restyle(gd,{{x:[lines.x],y:[lines.y],z:[lines.z]}},[bondIndex]);
-    }}
-
-    function applyVisibility() {{
-      var updates = {{}};
-      gd.data.forEach(function(tr, i) {{
-        var lg = tr.legendgroup || '';
-        var vis;
-        if (lg.indexOf('elem_') === 0) {{
-          var sym = lg.slice(5);
-          vis = elemVisible[sym] !== false;
-        }} else if (lg.indexOf('poly_group_') === 0) {{
-          var group = parseInt(lg.slice(11), 10);
-          vis = polyGroupVisible[group] !== false;
-        }} else if (lg === 'bonds') {{
-          var anyVisible = ELEMENTS.some(function(s) {{ return elemVisible[s]; }});
-          vis = anyVisible;
-        }} else {{
-          return; // unit_cell and measurement traces — don't touch
-        }}
-        updates[i] = vis;
-      }});
-      var indices = Object.keys(updates).map(Number);
-      if (indices.length)
-        Plotly.restyle(gd, {{'visible': indices.map(function(i){{ return updates[i]; }})}}, indices);
-      updateBonds();
-    }}
-
-    function applyPolyVisibility(group) {{
-      var legendgroup='poly_group_'+group, indices=[];
-      gd.data.forEach(function(trace,index) {{
-        if (trace.legendgroup === legendgroup) indices.push(index);
-      }});
-      if (indices.length)
-        Plotly.restyle(gd,{{visible:indices.map(function(){{return polyGroupVisible[group];}})}},indices);
-    }}
-
-    // ── element checkboxes ───────────────────────────────────────────────
-    ELEMENTS.forEach(function(sym) {{
-      var cb = document.getElementById('va-elem-' + sym);
-      if (!cb) return;
-      cb.checked = elemVisible[sym];
-      cb.addEventListener('change', function() {{
-        elemVisible[sym] = cb.checked;
-        applyVisibility();
-      }});
-    }});
-
-    // ── polyhedron checkboxes (grouped by name) ───────────────────────────
-    var seenGroups = {{}};
-    SHAPES_META.forEach(function(s) {{
-      if (seenGroups[s.group]) return;
-      seenGroups[s.group] = true;
-      var cb = document.getElementById('va-poly-group-' + s.group);
-      if (!cb) return;
-      cb.checked = polyGroupVisible[s.group];
-      cb.addEventListener('change', function() {{
-        polyGroupVisible[s.group] = cb.checked;
-        applyPolyVisibility(s.group);
-      }});
-    }});
-
-    // ── click handler: Shift+click ────────────────────────────────────────
-    function atomFromEvent(data) {{
-      if (!data || !data.points || !data.points.length) return null;
-      for (var p = 0; p < data.points.length; p++) {{
-        var pt = data.points[p];
-        var atom = null;
-        var traceName=pt.data && pt.data.name ? pt.data.name : '';
-        var groupedSym=null, groupedPoint=null;
-        if (traceName.indexOf('atoms_') === 0 && pt.pointNumber !== undefined) {{
-          groupedSym=traceName.slice(6);
-          groupedPoint=Math.floor(Number(pt.pointNumber)/UNIT_SPHERE.x.length);
-        }} else if (traceName.indexOf('click_targets_') === 0
-                   && pt.pointNumber !== undefined) {{
-          groupedSym=traceName.slice(14);
-          groupedPoint=Number(pt.pointNumber);
-        }}
-        if (groupedSym !== null) {{
-          var groupIndices=[];
-          FRAMES[currentFrame].s.forEach(function(sym,idx) {{
-            if (sym === groupedSym) groupIndices.push(idx);
-          }});
-          var idxFromGroup=groupIndices[groupedPoint];
-          if (idxFromGroup !== undefined) {{
-            atom={{atom_index:idxFromGroup,atom_symbol:groupedSym,
-              atom_position:FRAMES[currentFrame].p[idxFromGroup]}};
-          }}
-        }} else if (pt.data && pt.data.meta && pt.data.meta.atom_index !== undefined) {{
-          atom = pt.data.meta;
-        }} else if (pt.customdata && pt.customdata.atom_index !== undefined) {{
-          atom = pt.customdata;
-        }} else {{
-          var name = pt.data && pt.data.name ? pt.data.name : '';
-          var m = name.match(/^[A-Za-z]+_(\\d+)$/);
-          if (m) {{
-            var idxFromName = parseInt(m[1], 10);
-            var frameAtom = FRAMES[currentFrame];
-            atom = {{
-              atom_index: idxFromName,
-              atom_symbol: frameAtom.s[idxFromName],
-              atom_position: frameAtom.p[idxFromName]
-            }};
-          }}
-        }}
-        if (!atom) continue;
-        var idx = atom.atom_index !== undefined ? atom.atom_index : atom.index;
-        var sym = atom.atom_symbol || atom.sym;
-        var pos = atom.atom_position || atom.pos;
-        if (idx === undefined || !sym || !pos || elemVisible[sym] === false) continue;
-        return {{index: Number(idx), sym: sym, pos: pos}};
-      }}
-      return null;
-    }}
-
-    // Mesh batches carry only a compact atom-index map. Draw the tooltip in
-    // HTML so Plotly does not copy hover metadata to every sphere vertex.
-    var hoverHost=gd.parentElement || gd;
-    hoverHost.style.position='relative';
-    var atomHover=document.createElement('div');
-    atomHover.setAttribute('role','tooltip');
-    atomHover.style.cssText='display:none;position:absolute;z-index:1200;pointer-events:none;'
-      +'padding:6px 8px;border-radius:3px;white-space:nowrap;font:12px monospace;'
-      +'background:{theme["hover_bg"]};color:{theme["hover_text"]};'
-      +'border:1px solid {theme["hover_border"]};';
-    hoverHost.appendChild(atomHover);
-    gd.on('plotly_hover', function(data) {{
-      var atom=atomFromEvent(data);
-      if (!atom) {{ atomHover.style.display='none'; return; }}
-      var raw=FRAMES[currentFrame].r[atom.index];
-      atomHover.innerHTML='<b>'+atom.sym+'</b><br>Index: '+atom.index
-        +'<br>x: '+raw[0].toFixed(4)+'\u00a0\u00c5<br>y: '+raw[1].toFixed(4)
-        +'\u00a0\u00c5<br>z: '+raw[2].toFixed(4)+'\u00a0\u00c5';
-      atomHover.style.display='block';
-      var ev=data && data.event, box=hoverHost.getBoundingClientRect();
-      var left=ev && ev.clientX !== undefined ? ev.clientX-box.left+12 : 12;
-      var top=ev && ev.clientY !== undefined ? ev.clientY-box.top+12 : 12;
-      left=Math.max(4,Math.min(left,hoverHost.clientWidth-atomHover.offsetWidth-4));
-      top=Math.max(4,Math.min(top,hoverHost.clientHeight-atomHover.offsetHeight-4));
-      atomHover.style.left=left+'px'; atomHover.style.top=top+'px';
-    }});
-    gd.on('plotly_unhover', function() {{ atomHover.style.display='none'; }});
-
-    function addMeasurement(a, b) {{
-      var d = dist3(a.pos, b.pos);
-      var mx=(a.pos[0]+b.pos[0])/2, my=(a.pos[1]+b.pos[1])/2, mz=(a.pos[2]+b.pos[2])/2;
-      var lineTrace = {{type:'scatter3d', mode:'lines',
-        x:[a.pos[0],b.pos[0]], y:[a.pos[1],b.pos[1]], z:[a.pos[2],b.pos[2]],
-        line:{{color:'{theme["accent"]}',width:5}},
-        hoverinfo:'none', showlegend:false, name:'measure_line'}};
-      var labelTrace = {{type:'scatter3d', mode:'text+markers',
-        x:[mx], y:[my], z:[mz],
-        text:[d.toFixed(3)+' \u00c5'],
-        textfont:{{color:'{theme["accent"]}',size:13,family:'monospace'}},
-        textposition:'top center',
-        marker:{{size:3,color:'{theme["accent"]}',opacity:0.8}},
-        hoverinfo:'none', showlegend:false, name:'measure_label'}};
-      var nBefore = gd.data.length;
-      Plotly.addTraces(gd, [lineTrace, labelTrace]);
-      measurements.push({{traceIndices:[nBefore,nBefore+1]}});
-    }}
-
-    gd.on('plotly_click', function(data) {{
-      var ev = (data && data.event) ? data.event : null;
-      var selecting = selectAtPointerDown || !!(ev && ev.shiftKey);
-      selectAtPointerDown = false;
-      if (!ENABLE_MEASUREMENTS || !selecting) return;
-      var atom = atomFromEvent(data);
-      if (atom === null) return;
-      if (firstAtom === null) {{
-        firstAtom = atom;
-        setStatus('\u25cf Selected: '+atom.sym+' #'+atom.index
-                  +'  \u2014  '+(touchMode ? 'tap' : 'Shift+click')+' a second atom to measure',
-                  '{theme["select_color"]}');
-      }} else if (firstAtom.index === atom.index) {{
-        firstAtom = null;
-        setStatus('Selection cleared.', '{theme["status_color"]}');
-      }} else {{
-        addMeasurement(firstAtom, atom);
-        var d = dist3(firstAtom.pos, atom.pos);
-        setStatus(firstAtom.sym+'#'+firstAtom.index+' \u2194 '
-                  +atom.sym+'#'+atom.index+':  '+d.toFixed(4)+' \u00c5',
-                  '{theme["accent"]}');
-        firstAtom = null;
-      }}
-    }});
-
-    // ── clear measurements button ─────────────────────────────────────────
-    function clearMeasurements() {{
-      var removed=Promise.resolve();
-      if (measurements.length) {{
-        var toRemove = [];
-        measurements.forEach(function(m) {{ toRemove = toRemove.concat(m.traceIndices); }});
-        toRemove.sort(function(a,b){{return b-a;}});
-        removed=Plotly.deleteTraces(gd, toRemove);
-      }}
-      measurements = []; firstAtom = null;
-      return removed;
-    }}
-    if (clearBtn) {{
-      clearBtn.addEventListener('click', function() {{
-        clearMeasurements();
-        setStatus('Measurements cleared.', '{theme["status_color"]}');
-      }});
-    }}
-
-    // ── trajectory controls ───────────────────────────────────────────────
-    if (N_FRAMES > 1) {{
-      var slider   = root ? root.querySelector('#va-frame-slider') : null;
-      var frameLbl = root ? root.querySelector('#va-frame-label') : null;
-      var playBtn  = root ? root.querySelector('#va-play') : null;
-      var nextFrame = null;
-      var rendering = false;
-      var renderPromise = Promise.resolve();
-
-      function canRestyle(traces) {{
-        if (gd.data.length !== traces.length) return false;
-        for (var i=0; i<traces.length; i++) {{
-          if (gd.data[i].type !== traces[i].type || gd.data[i].name !== traces[i].name)
-            return false;
-          if (traces[i].name.indexOf('atoms_') === 0
-              && gd.data[i].x.length !== traces[i].x.length) return false;
-        }}
-        return true;
-      }}
-
-      function renderFrame(traces) {{
-        if (!canRestyle(traces)) return Plotly.react(gd,traces,gd.layout);
-        var indices=traces.map(function(_,i){{return i;}});
-        return Plotly.restyle(gd,{{
-          x:traces.map(function(trace){{return trace.x;}}),
-          y:traces.map(function(trace){{return trace.y;}}),
-          z:traces.map(function(trace){{return trace.z;}})
-        }},indices).then(function() {{
-          var polyIndices=[], polyMeshes=[];
-          traces.forEach(function(trace,i) {{
-            if (trace.type === 'mesh3d' && trace.name.indexOf('poly_') === 0) {{
-              polyIndices.push(i); polyMeshes.push(trace);
-            }}
-          }});
-          if (!polyIndices.length) return;
-          return Plotly.restyle(gd,{{
-            i:polyMeshes.map(function(trace){{return trace.i;}}),
-            j:polyMeshes.map(function(trace){{return trace.j;}}),
-            k:polyMeshes.map(function(trace){{return trace.k;}})
-          }},polyIndices);
-        }});
-      }}
-
-      function goToFrame(f) {{
-        nextFrame = Math.max(0, Math.min(N_FRAMES-1, f));
-        if (rendering) return renderPromise;
-        rendering = true;
-        function renderLatest() {{
-          var target = nextFrame;
-          nextFrame = null;
-          return clearMeasurements()
-            .then(function() {{ return renderFrame(frameTraces(FRAMES[target])); }})
-            .then(function() {{
-              currentFrame = target;
-              if (slider) slider.value = target;
-              if (frameLbl) frameLbl.textContent = (target+1)+' / '+N_FRAMES;
-              if (!slider && gd.layout.sliders && gd.layout.sliders.length)
-                gd.layout.sliders[0].active = target;
-              if (nextFrame !== null) return renderLatest();
-              rendering = false;
-            }});
-        }}
-        renderPromise = renderLatest();
-        return renderPromise;
-      }}
-
-      function scheduleNextFrame(delay) {{
-        clearTimeout(playTimer);
-        if (!playing) return;
-        playTimer = setTimeout(function() {{
-          if (!playing) return;
-          var started = Date.now();
-          goToFrame((currentFrame+1) % N_FRAMES).then(function() {{
-            scheduleNextFrame(Math.max(0, 250 - (Date.now() - started)));
-          }});
-        }}, delay);
-      }}
-
-      if (slider) {{
-        slider.addEventListener('input', function() {{
-          goToFrame(parseInt(slider.value, 10));
-        }});
-      }}
-      if (playBtn) {{
-        playBtn.addEventListener('click', function() {{
-          playing = !playing;
-          playBtn.textContent = playing ? '\u23f8 Pause' : '\u25b6 Play';
-          if (playing) {{
-            scheduleNextFrame(250);
-          }} else {{
-            clearTimeout(playTimer);
-          }}
-        }});
-      }}
-
-      // Native-looking notebook controls use method="skip" and arrive here.
-      gd.on('plotly_sliderchange', function(event) {{
-        var f = Number(event.step && event.step.args ? event.step.args[0] : 0);
-        goToFrame(f);
-      }});
-      gd.on('plotly_buttonclicked', function(event) {{
-        var action = event.button && event.button.args ? event.button.args[0] : null;
-        if (action === 'play' && !playing) {{ playing=true; scheduleNextFrame(250); }}
-        if (action === 'pause') {{ playing=false; clearTimeout(playTimer); }}
-      }});
-
-    }}
-  }}
-
-  document.addEventListener('DOMContentLoaded', init);
-  if (document.readyState !== 'loading') init();
-}})();
-</script>
-"""
+    element_controls = "".join(
+        f'<label><input type="checkbox" id="va-elem-{escape(sym)}" checked>'
+        f'<i style="background:{config["colors"].get(sym, "#FF69B4")}"></i>{escape(sym)}</label>'
+        for sym in config["elements"]
+    )
+    groups = {shape["group"]: shape for shape in config["shapes"]}
+    shape_controls = "".join(
+        f'<label><input type="checkbox" id="va-poly-group-{group}"'
+        + (" checked" if shape["visible"] else "")
+        + f'><i style="background:{escape(shape["color"], quote=True)}"></i>'
+        + f'{escape(shape["name"])}</label>'
+        for group, shape in groups.items()
+    )
+    measurement_controls = """
+<div id="va-toolbar"><span id="va-status">Shift+click an atom to start measuring</span>
+<button id="va-clear" type="button">Clear measurements</button></div>""" if config["measurements"] else ""
+    trajectory_controls = f"""
+<div id="va-traj-bar"><button id="va-play" type="button" aria-pressed="false">▶ Play</button>
+<input id="va-frame-slider" aria-label="Trajectory frame" type="range" min="0" max="{len(config['frames'])-1}" value="0" step="1">
+<span id="va-frame-label">1 / {len(config['frames'])}</span></div>""" if len(config["frames"]) > 1 else ""
+    # JSON is data, even when titles or shape names contain HTML/script text.
+    serialized = json.dumps(config, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
+    scripts = [post_script] if isinstance(post_script, str) else (post_script or [])
+    extra_script = "\n".join(script.replace("{plot_id}", root_id) for script in scripts)
+    document = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{escape(config['title'])}</title>
+<style>
+html,body {{ margin:0; width:100%; height:100%; overflow:hidden; }}
+.va-root {{ display:flex; flex-direction:column; height:100vh; height:100dvh; width:100%;
+  background:var(--body-bg); color:var(--text-color); font:12px monospace; }}
+.va-root button {{ font:inherit; color:var(--select-color); background:var(--hover-bg);
+  border:1px solid var(--toolbar-border); border-radius:4px; padding:5px 10px; cursor:pointer; }}
+.va-root button:hover {{ filter:brightness(1.15); }}
+.va-root button[aria-pressed="true"] {{ border-color:var(--select-color); }}
+#va-toolbar,#va-traj-bar,#va-visibility,#va-heading {{ display:flex; align-items:center;
+  flex-wrap:wrap; gap:8px 12px; padding:6px 14px; flex:0 0 auto;
+  background:var(--toolbar-bg); border-bottom:1px solid var(--toolbar-border); }}
+#va-status,#va-frame-slider {{ flex:1; }}
+#va-frame-label {{ min-width:70px; text-align:right; }}
+#va-visibility label {{ display:inline-flex; align-items:center; gap:4px; cursor:pointer; color:var(--cb-text); }}
+#va-visibility i {{ width:10px; height:10px; border-radius:50%; }}
+#va-heading {{ justify-content:space-between; color:var(--title-color); }}
+#va-title {{ font-weight:bold; font-size:18px; }}
+#va-view-controls {{ display:flex; flex-wrap:wrap; gap:6px; }}
+#va-viewport {{ flex:1 1 auto; min-height:0; position:relative; overflow:hidden; touch-action:none; }}
+#va-viewport canvas {{ width:100%; height:100%; display:block; touch-action:none; }}
+#va-camera {{ position:absolute; bottom:10px; left:10px; color:var(--annot-color);
+  font-size:11px; pointer-events:none; }}
+#va-hover {{ position:absolute; z-index:2; white-space:pre; pointer-events:none;
+  padding:6px 8px; border-radius:3px; background:var(--hover-bg); color:var(--hover-text);
+  border:1px solid var(--hover-border); }}
+.va-measure-label,.va-axis-label {{ position:absolute; pointer-events:none;
+  transform:translate(-50%,-120%); color:var(--text-color); white-space:nowrap; }}
+.va-measure-label {{ color:var(--accent); font-size:13px; }}
+[hidden] {{ display:none !important; }}
+@media (max-width: 600px), (pointer: coarse) {{
+  .va-root button {{ min-height:44px; }}
+  #va-heading,#va-toolbar,#va-traj-bar,#va-visibility {{ padding:5px 8px; }}
+  #va-title {{ font-size:14px; }}
+  #va-visibility {{ max-height:22vh; overflow:auto; }}
+  input[type="checkbox"] {{ width:20px; height:20px; }}
+  #va-camera {{ font-size:9px; }}
+}}
+</style></head><body>
+<div id="{escape(root_id, quote=True)}" class="va-root" style="{variables}">
+<div id="va-heading"><span id="va-title">{escape(config['title'])}</span>
+<div id="va-view-controls"><button id="va-pan" type="button" aria-pressed="false">Pan</button>
+<button id="va-reset" type="button">Reset camera</button>
+<button id="va-download" type="button">Save PNG</button>
+<button id="va-theme" type="button">Light theme</button></div></div>
+{measurement_controls}
+<div id="va-visibility">{element_controls}{shape_controls}</div>
+{trajectory_controls}
+<div id="va-viewport"><span id="va-camera"></span><div id="va-hover" role="tooltip" hidden></div></div>
+</div>
+<script type="application/json" data-va-config>{serialized}</script>
+<script>{_viewer_bundle()}
+;(() => {{ const data = document.currentScript.previousElementSibling;
+ViewAtoms.mount(data.previousElementSibling, JSON.parse(data.textContent)); }})();
+{extra_script}</script>
+</body></html>"""
+    if full_html:
+        return document
+    def css_size(value):
+        return f"{value}px" if isinstance(value, (int, float)) else str(value)
+    width = escape(css_size(default_width), quote=True)
+    height = escape(css_size(default_height), quote=True)
+    return (
+        '<iframe title="Interactive atom viewer" sandbox="allow-scripts allow-downloads" '
+        f'style="border:0;display:block;width:{width};height:{height}" '
+        f'srcdoc="{escape(document, quote=True)}"></iframe>'
+    )
 
 
-def _enable_notebook_measurements(
-    fig: go.Figure,
-    post_script: str,
-    plotly_config: dict,
-) -> None:
-    """Make notebook and direct HTML representations include viewer JavaScript."""
-    original_to_html = fig.to_html
-    original_write_html = fig.write_html
+def _attach_interactive_viewer(fig: go.Figure, render_html, plotly_config: dict) -> None:
+    """Keep Plotly's figure/export API and use the GPU viewer for HTML displays."""
+    import inspect
+    import plotly.io as pio
+
     original_show = fig.show
 
     def _to_html(self, *args, **kwargs):
-        kwargs.setdefault("post_script", post_script)
-        kwargs.setdefault("auto_play", False)
-        return original_to_html(*args, **kwargs)
+        options = inspect.signature(pio.to_html).bind(self, *args, **kwargs).arguments
+        options.pop("fig")
+        return render_html(**options)
 
-    def _write_html(self, *args, **kwargs):
-        kwargs.setdefault("post_script", post_script)
-        kwargs.setdefault("auto_play", False)
-        return original_write_html(*args, **kwargs)
+    def _write_html(self, file, *args, **kwargs):
+        options = inspect.signature(pio.write_html).bind(self, file, *args, **kwargs).arguments
+        options.pop("fig")
+        options.pop("file")
+        auto_open = options.pop("auto_open", False)
+        document = render_html(**options)
+        if hasattr(file, "write"):
+            file.write(document)
+        else:
+            path = Path(file)
+            path.write_text(document, encoding="utf-8")
+            if auto_open:
+                webbrowser.open(path.resolve().as_uri())
 
     def _show(self, *args, **kwargs):
         renderer = kwargs.get("renderer", args[0] if args else None)
         if renderer in {"png", "jpeg", "jpg", "svg", "pdf", "json"}:
             return original_show(*args, **kwargs)
         in_notebook = _in_jupyter() and renderer != "browser"
-        html = original_to_html(
+        document = render_html(
             full_html=not in_notebook,
-            include_plotlyjs=True,
-            include_mathjax=False,
-            config=kwargs.get("config", plotly_config),
             default_width=kwargs.get("width", "100%"),
             default_height=kwargs.get("height", "650px"),
-            post_script=post_script,
-            auto_play=False,
+            config=kwargs.get("config", plotly_config),
         )
         if in_notebook:
             from IPython.display import HTML, display
-            return display(HTML(html))
-        temporary = tempfile.NamedTemporaryFile(
-            suffix=".html", delete=False, mode="w", encoding="utf-8",
-        )
-        temporary.write(html); temporary.close()
-        return webbrowser.open("file://" + os.path.abspath(temporary.name))
+            return display(HTML(document))
+        with tempfile.NamedTemporaryFile(suffix=".html", delete=False, mode="w", encoding="utf-8") as temporary:
+            temporary.write(document)
+        return webbrowser.open(Path(temporary.name).resolve().as_uri())
 
-    def _repr_mimebundle(self, include=None, exclude=None, validate=True, **kwargs):
-        return {
-            "text/html": original_to_html(
-                full_html=False,
-                include_plotlyjs=True,
-                include_mathjax=False,
-                config=plotly_config,
-                default_width="100%",
-                default_height="650px",
-                post_script=post_script,
-                auto_play=False,
-            )
-        }
+    def _repr_mimebundle(self, include=None, exclude=None, **kwargs):
+        return {"text/html": render_html(full_html=False, default_height="650px")}
 
     fig.to_html = MethodType(_to_html, fig)
     fig.write_html = MethodType(_write_html, fig)
     fig.show = MethodType(_show, fig)
     fig._ipython_display_ = MethodType(lambda self: self.show(), fig)
     fig._repr_mimebundle_ = MethodType(_repr_mimebundle, fig)
-
-
-# ---------------------------------------------------------------------------
-# HTML wrapper
-# ---------------------------------------------------------------------------
-def _wrap_html(
-    plotly_div: str,
-    js_block: str,
-    theme: dict[str, str],
-    n_frames: int,
-    elements: list[str],
-    elements_colors: dict[str, str],
-    shapes_meta: list[dict],
-    hidden_elements: set[str],
-    enable_measurements: bool = True,
-) -> str:
-    th = theme
-
-    # Element checkboxes
-    elem_cbs = ""
-    for sym in elements:
-        checked = "" if sym in hidden_elements else "checked"
-        col = elements_colors.get(sym, "#aaaaaa")
-        elem_cbs += (
-            f'<label style="display:inline-flex;align-items:center;gap:4px;'
-            f'margin-right:10px;cursor:pointer;color:{th["cb_text"]};font-size:12px;">'
-            f'<input type="checkbox" id="va-elem-{sym}" {checked} '
-            f'style="accent-color:{col};">'
-            f'<span style="display:inline-block;width:10px;height:10px;'
-            f'border-radius:50%;background:{col};margin-right:2px;"></span>'
-            f'{sym}</label>'
-        )
-
-    # Polyhedron checkboxes, one per named group
-    poly_cbs = ""
-    seen_groups: set[int] = set()
-    for sm in shapes_meta:
-        group = sm["group"]
-        if group in seen_groups:
-            continue
-        seen_groups.add(group)
-        checked = "checked" if sm["visible"] else ""
-        color = sm["color"]
-        poly_cbs += (
-            f'<label style="display:inline-flex;align-items:center;gap:4px;'
-            f'margin-right:10px;cursor:pointer;color:{th["cb_text"]};font-size:12px;">'
-            f'<input type="checkbox" id="va-poly-group-{group}" {checked} '
-            f'style="accent-color:{color};">'
-            f'<span style="display:inline-block;width:10px;height:10px;'
-            f'background:{color};opacity:0.7;margin-right:2px;"></span>'
-            f'{escape(sm["name"])}</label>'
-        )
-
-    slider_html = ""
-    if n_frames > 1:
-        slider_html = f"""
-<div id="va-traj-bar">
-  <button id="va-play">&#9654; Play</button>
-  <input id="va-frame-slider" type="range" min="0" max="{n_frames-1}" value="0" step="1">
-  <span id="va-frame-label">1 / {n_frames}</span>
-</div>"""
-
-    visibility_row = ""
-    if elem_cbs or poly_cbs:
-        sections = []
-        if elem_cbs:
-            sections.append(
-                f'<span style="margin-right:6px;color:{th["hint_color"]};font-size:11px;">Atoms:</span>'
-                + elem_cbs
-            )
-        if poly_cbs:
-            sections.append(
-                f'<span style="margin-right:6px;color:{th["hint_color"]};font-size:11px;">Polyhedra:</span>'
-                + poly_cbs
-            )
-        visibility_row = (
-            f'<div id="va-visibility" style="display:flex;align-items:center;'
-            f'flex-wrap:wrap;gap:4px;padding:5px 14px;'
-            f'background:{th["toolbar_bg"]};border-bottom:1px solid {th["toolbar_border"]};">'
-            + "  ".join(sections)
-            + "</div>"
-        )
-
-    measurement_toolbar = ""
-    if enable_measurements:
-        measurement_toolbar = """
-  <div id="va-toolbar">
-    <span id="va-status">Shift+click an atom to start measuring</span>
-    <span id="va-hint">Shift+click &#8594; select &#8195; Shift+click again &#8594; measure</span>
-    <button id="va-clear">Clear measurements</button>
-  </div>"""
-
-    return f"""<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<style>
-  html, body {{ margin:0; padding:0; height:100%; width:100%;
-    background:{th["body_bg"]}; font-family:monospace; overflow:hidden; }}
-  #va-root {{ display:flex; flex-direction:column; height:100vh; height:100dvh; width:100vw; }}
-  #va-toolbar {{ display:flex; align-items:center; gap:12px;
-    padding:6px 14px; background:{th["toolbar_bg"]};
-    border-bottom:1px solid {th["toolbar_border"]}; flex:0 0 auto; }}
-  #va-status {{ flex:1; font-size:12px; color:{th["status_color"]}; }}
-  #va-clear {{ padding:4px 12px; font-size:11px; font-family:monospace;
-    background:{th["hover_bg"]}; color:{th["accent"]};
-    border:1px solid {th["accent"]}; border-radius:4px; cursor:pointer; }}
-  #va-clear:hover {{ filter:brightness(1.15); }}
-  #va-hint {{ font-size:11px; color:{th["hint_color"]}; }}
-  #va-traj-bar {{ display:flex; align-items:center; gap:12px;
-    padding:6px 14px; background:{th["toolbar_bg"]};
-    border-bottom:1px solid {th["toolbar_border"]}; flex:0 0 auto; }}
-  #va-play {{ padding:4px 12px; font-size:12px; font-family:monospace;
-    background:{th["hover_bg"]}; color:{th["select_color"]};
-    border:1px solid {th["select_color"]}; border-radius:4px; cursor:pointer; }}
-  #va-play:hover {{ filter:brightness(1.15); }}
-  #va-frame-slider {{ flex:1; }}
-  #va-frame-label {{ font-size:12px; color:{th["status_color"]}; min-width:70px; text-align:right; }}
-  #va-plot-wrap {{ flex:1 1 auto; min-height:0; position:relative; touch-action:none; }}
-  #va-plot-wrap .js-plotly-plot, #va-plot-wrap .plot-container {{
-    width:100% !important; height:100% !important; }}
-  @media (max-width: 600px), (pointer: coarse) {{
-    #va-toolbar {{ flex-wrap:wrap; gap:6px 10px;
-      padding:6px max(8px, env(safe-area-inset-right)) 6px max(8px, env(safe-area-inset-left)); }}
-    #va-status {{ flex-basis:calc(100% - 100px); }}
-    #va-hint {{ display:none; }}
-    #va-clear, #va-play {{ min-height:44px; }}
-    #va-visibility {{ max-height:22vh; overflow:auto; }}
-    #va-traj-bar {{ gap:8px; padding:4px 8px; }}
-    #va-frame-label {{ min-width:52px; }}
-    input[type="checkbox"] {{ width:20px; height:20px; }}
-  }}
-</style>
-</head>
-<body>
-<div id="va-root">
-  {measurement_toolbar}
-  {visibility_row}
-  {slider_html}
-  <div id="va-plot-wrap">{plotly_div}</div>
-</div>
-{js_block}
-</body>
-</html>"""
-
-
-# ---------------------------------------------------------------------------
-# Plotly native controls for Jupyter
-# ---------------------------------------------------------------------------
-def _add_jupyter_animation(
-    fig: go.Figure,
-    n_frames: int,
-    theme: dict[str, str],
-) -> None:
-    """Add notebook controls; compact JavaScript performs the frame updates."""
-    th = theme
-
-    fig.update_layout(
-        updatemenus=[{
-            "type": "buttons",
-            "showactive": False,
-            "y": 0,
-            "x": 0.05,
-            "xanchor": "right",
-            "yanchor": "top",
-            "buttons": [
-                {"label": "\u25b6 Play", "method": "skip", "args": ["play"]},
-                {"label": "\u23f8 Pause", "method": "skip", "args": ["pause"]},
-            ],
-            "bgcolor": th["toolbar_bg"],
-            "bordercolor": th["toolbar_border"],
-            "font": {"color": th["select_color"], "family": "monospace", "size": 12},
-        }],
-        sliders=[{
-            "active": 0,
-            "currentvalue": {
-                "prefix": "Frame: ", "visible": True, "xanchor": "center",
-                "font": {"color": th["text_color"], "family": "monospace", "size": 11},
-            },
-            "transition": {"duration": 0},
-            "pad": {"b": 4, "t": 4},
-            "len": 0.55,
-            "x": 0.2,
-            "y": 0,
-            "bgcolor": th["toolbar_bg"],
-            "bordercolor": th["toolbar_border"],
-            "tickcolor": th["text_color"],
-            "font": {"color": th["text_color"], "size": 10},
-            "steps": [
-                {"args": [frame], "label": str(frame + 1), "method": "skip"}
-                for frame in range(n_frames)
-            ],
-        }],
-        margin={"l": 0, "r": 0, "t": 40, "b": 80},
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2073,7 +1249,7 @@ def view_atoms(
     enable_measurements: bool = True,
 ) -> go.Figure:
     """
-    Visualise an ASE Atoms object (or a trajectory) interactively with Plotly.
+    Visualise ASE Atoms with GPU playback; return a Plotly figure for exports.
 
     Parameters
     ----------
@@ -2228,7 +1404,7 @@ def view_atoms(
     first    = frames_atoms[0]
     n_atoms  = len(first)
     display_title = first.get_chemical_formula() if title is None else str(title)
-    centre   = first.get_positions().mean(axis=0)
+    centre   = first.get_positions().mean(axis=0) if n_atoms else np.zeros(3)
     eff_scale = 0.0 if style == "sticks" else atom_scale
 
     needs_compact = needs_html or in_jupyter
@@ -2418,57 +1594,52 @@ def view_atoms(
             fps=gif_fps,
         )
 
-    compact_js = ""
-    if needs_compact:
-        compact = {"separators": (",", ":")}
-        compact_js = _build_js(
-            frames_json=json.dumps(frame_payloads, **compact),
-            n_frames=n_frames, theme=th,
-            elements_json=json.dumps(elements_ordered, **compact),
-            shapes_meta_json=json.dumps(shapes_meta, **compact),
-            hidden_elements_json=json.dumps(sorted(hidden_set), **compact),
-            style=style, eff_scale=eff_scale,
-            sphere_resolution=sphere_resolution,
-            centre_json=json.dumps(centre.tolist(), **compact),
-            radius_table=radius_table,
-            enable_measurements=enable_measurements,
-        )
+    # Payloads remain compact; interactive frames never contain sphere vertices.
+    def render_html(**options):
+        nonlocal frame_payloads
+        if not frame_payloads:
+            frame_payloads = [
+                _frame_payload(frame, centre, bond_tolerance, shapes, show_cell,
+                               style != "spacefill", radius_table, hidden_set)
+                for frame in frames_atoms
+            ]
+        viewer_config = {
+            "frames": frame_payloads,
+            "elements": elements_ordered or list(dict.fromkeys(
+                symbol for frame in frames_atoms
+                for symbol in frame.get_chemical_symbols() if symbol not in hidden_set
+            )),
+            "shapes": shapes_meta,
+            "style": style,
+            "scale": eff_scale,
+            "resolution": sphere_resolution,
+            "sphere": _viewer_sphere_mesh(sphere_resolution),
+            "atomLighting": _ATOM_LIGHTING,
+            "atomLightPosition": _ATOM_LIGHT_POSITION,
+            "radii": radius_table,
+            "defaultRadius": DEFAULT_RADIUS,
+            "colors": CPK_COLOURS,
+            "centre": centre.tolist(),
+            "camera": fig.layout.scene.camera.to_plotly_json(),
+            "showGrid": show_grid,
+            "theme": theme,
+            "themes": THEMES,
+            "measurements": enable_measurements,
+            "title": display_title + f" · {n_atoms} atoms"
+                     + (f" · {n_frames} frames" if n_frames > 1 else ""),
+            "plotlyConfig": {**plotly_config, **(options.pop("config", None) or {})},
+        }
+        return _viewer_html(viewer_config, **options)
 
+    _attach_interactive_viewer(fig, render_html, plotly_config)
     if needs_html:
-        elem_colors = {sym: _cpk_colour(sym) for sym in elements_ordered}
-
-        def _render_html() -> str:
-            div_str = fig.to_html(
-                full_html=False, include_plotlyjs=True, include_mathjax=False,
-                config=plotly_config, default_width="100%", default_height="100%",
-            )
-            return _wrap_html(
-                plotly_div=div_str, js_block=compact_js, theme=th,
-                n_frames=n_frames,
-                elements=elements_ordered, elements_colors=elem_colors,
-                shapes_meta=shapes_meta, hidden_elements=hidden_set,
-                enable_measurements=enable_measurements,
-            )
-
-        html_str = _render_html()
+        html_str = render_html()
         if save_html:
-            with open(save_html, "w", encoding="utf-8") as fh:
-                fh.write(html_str)
+            Path(save_html).write_text(html_str, encoding="utf-8")
             print(f"HTML saved -> {save_html}")
-
         if show_html:
-            tmp = tempfile.NamedTemporaryFile(suffix=".html", delete=False, mode="w",
-                                              encoding="utf-8")
-            tmp.write(html_str); tmp.close()
-            webbrowser.open("file://" + os.path.abspath(tmp.name))
-
-    if needs_compact:
-        if n_frames > 1:
-            _add_jupyter_animation(fig, n_frames, th)
-        _enable_notebook_measurements(
-            fig,
-            compact_js[compact_js.index("<script>") + 8:compact_js.rindex("</script>")],
-            plotly_config,
-        )
+            with tempfile.NamedTemporaryFile(suffix=".html", delete=False, mode="w", encoding="utf-8") as temporary:
+                temporary.write(html_str)
+            webbrowser.open(Path(temporary.name).resolve().as_uri())
 
     return fig

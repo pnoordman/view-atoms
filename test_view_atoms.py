@@ -1,6 +1,8 @@
 """Focused regression checks for view_atoms performance paths."""
 
 import io
+import re
+from html import unescape
 import json
 import os
 import tempfile
@@ -12,6 +14,38 @@ import numpy as np
 from ase import Atoms
 
 import view_atoms as va
+
+
+def viewer_document(html):
+    if html.startswith('<iframe'):
+        html = unescape(re.search(r'srcdoc="([^"]*)"', html).group(1))
+    return html
+
+
+def viewer_config(html):
+    document = viewer_document(html)
+    return json.loads(re.search(
+        r'<script type="application/json" data-va-config>(.*?)</script>',
+        document, re.S,
+    ).group(1))
+
+
+def test_original_sphere_geometry_and_normals() -> None:
+    sphere = va._viewer_sphere_mesh(8)
+    assert va._viewer_sphere_mesh(8) is sphere
+    x, y, z, i, j, k = va._unit_sphere_mesh(8)
+    assert np.array_equal(np.asarray(sphere["positions"]).reshape(-1,3), np.column_stack((x,y,z)))
+    assert np.array_equal(np.asarray(sphere["indices"]).reshape(-1,3), np.column_stack((i,j,k)))
+    normals = np.asarray(sphere["normals"]).reshape(-1,3)
+    # Reference values from Plotly's original normals.vertexNormals routine.
+    expected = [
+        [0.42471153836257614, 0.20453029719011667, 0.8819225967810422],
+        [0.877607291562536, 0.422633396896936, 0.22624423445389052],
+        [0.5154429104341992, 0.5980970452810915, 0.613676242418712],
+        [-0.8744281490067206, 0.4328887790578498, 0.21904957701507766],
+    ]
+    assert np.allclose(normals[[1,3,10,27]], expected, atol=1e-14)
+    assert np.isfinite(normals).all()
 
 
 def test_element_batched_atoms_and_continuous_playback() -> None:
@@ -159,84 +193,26 @@ def test_element_batched_atoms_and_continuous_playback() -> None:
         Atoms("HO", positions=[[0, 0, 0], [0, 0, 2]]),
     ]
     payloads = [
-        va._frame_payload(frame, np.zeros(3), 1.2, None, False, False)
+        va._frame_payload(frame, frames[0].get_positions().mean(axis=0), 1.2, None, False, False)
         for frame in frames
     ]
-    frames_json = json.dumps(payloads, separators=(",", ":"))
-    javascript = va._build_js(
-        frames_json=frames_json,
-        n_frames=2,
-        theme=va.THEMES["dark"],
-        elements_json='["H","O"]',
-        shapes_meta_json="[]",
-        hidden_elements_json="[]",
-        style="spacefill",
-        eff_scale={"H": 0.2},
-        sphere_resolution=4,
-        centre_json="[0,0,0]",
-    )
-    assert frames_json in javascript
-    assert 'var ATOM_SCALE     = {"H": 0.2};' in javascript
-    assert "sphereBatch(positions,indices,radius)" in javascript
-    assert "sphereBatch(positions,indices,radius,tips)" not in javascript
-    frame_traces_js = javascript.split("function frameTraces(frame)", 1)[1].split(
-        "function init()", 1,
-    )[0]
-    assert "customdata" not in frame_traces_js
-    assert "meta:" not in frame_traces_js
-    assert "setAttribute('role','tooltip')" in javascript
-    assert "gd.on('plotly_hover'" in javascript
-    assert "gd.on('plotly_unhover'" in javascript
-    assert "ev.pointerType === 'touch'" in javascript
-    assert "pinchDistance/distance" in javascript
-    assert "queueCamera(pinchCamera)" in javascript
-    assert "(touchMode ? 'tap' : 'Shift+click')" in javascript
-    assert "function renderFrame(traces)" in javascript
-    assert "if (!canRestyle(traces)) return Plotly.react" in javascript
-    assert "return Plotly.restyle(gd," in javascript
-    assert "i:polyMeshes.map" in javascript
-    assert "return clearMeasurements()" in javascript
-    assert "return renderFrame(frameTraces(FRAMES[target]))" in javascript
-    assert "Plotly.react(gd, frameTraces" not in javascript
-    assert "if (!playing || ev.shiftKey || ev.button !== 0 || !isScenePointer(ev)) return" in javascript
-    assert "if (!playing || !isScenePointer(ev)) return" in javascript
-    assert "cameraRaf=requestAnimationFrame" in javascript
-    assert "Plotly.relayout(gd,{'scene.camera':next})" in javascript
-    assert "dragmode === 'pan'" in javascript
-    assert "right=cross(view,{x:0,y:1,z:0})" in javascript
-    assert "if (dragmode === false) return" in javascript
-    assert "dragmode === 'zoom'" in javascript
-    assert "dragmode !== 'turntable'" in javascript
-    assert "var ex=eye.x-center.x, ey=eye.y-center.y, ez=eye.z-center.z" in javascript
-    render_latest = javascript.split("function renderLatest()", 1)[1].split(
-        "renderPromise = renderLatest()", 1,
-    )[0]
-    assert render_latest.index("renderFrame(") < render_latest.index(
-        "currentFrame = target",
-    )
-    scheduler = javascript.split("function scheduleNextFrame(delay)", 1)[1].split(
-        "if (slider)", 1,
-    )[0]
-    assert "cameraDrag" not in scheduler
-    assert "name:sym+'_'+idx" not in javascript
-    assert "name:'click_targets',legendgroup:'click_targets'" not in javascript
-    assert "viewInteracting" not in javascript
-    assert "viewInteractionUntil" not in javascript
-
-    ionic_javascript = va._build_js(
-        frames_json=frames_json,
-        n_frames=2,
-        theme=va.THEMES["dark"],
-        elements_json='["Li","O"]',
-        shapes_meta_json="[]",
-        hidden_elements_json="[]",
-        style="spacefill",
-        eff_scale=0.4,
-        sphere_resolution=4,
-        centre_json="[0,0,0]",
-        radius_table=va.IONIC_RADII,
-    )
-    assert f"var RADII          = {json.dumps(va.IONIC_RADII)};" in ionic_javascript
+    with patch("view_atoms._in_jupyter", return_value=False):
+        figure = va.view_atoms(frames, show_cell=False, atom_scale={"H": 0.2})
+    html = figure.to_html(full_html=False, include_plotlyjs=False)
+    config = viewer_config(html)
+    assert config["frames"] == json.loads(json.dumps(payloads))
+    assert config["scale"] == {"H": 0.2}
+    assert config["elements"] == ["H", "O"]
+    assert "Plotly.restyle" not in html and "Plotly.relayout" not in html
+    assert '<script src=' not in html
+    assert '<iframe' in html
+    assert 'id="va-traj-bar"' in viewer_document(html)
+    assert config["radii"] == va.COVALENT_RADII
+    atom_mesh = next(trace for trace in figure.data if trace.name == "atoms_H")
+    assert config["atomLighting"] == atom_mesh.lighting.to_plotly_json()
+    assert config["atomLightPosition"] == atom_mesh.lightposition.to_plotly_json()
+    ionic = va.view_atoms(Atoms("LiO", positions=[[0,0,0],[1,1,1]]), radius_type="ionic")
+    assert viewer_config(ionic.to_html())["radii"] == va.IONIC_RADII
 
 
 def test_shape_name_grouping_and_initial_visibility() -> None:
@@ -287,9 +263,9 @@ def test_shape_name_grouping_and_initial_visibility() -> None:
     assert "Ignored" not in html
     assert 'id="va-poly-group-0" checked' not in html
     assert 'id="va-poly-group-1" checked' in html
-    assert "polyGroupVisible" in html
-    assert "polyColorVisible" not in html
-    assert "function applyPolyVisibility(group)" in html
+    config = viewer_config(html)
+    assert [shape["group"] for shape in config["shapes"]] == [0, 0, 0, 0, 1]
+    assert [shape["visible"] for shape in config["shapes"]] == [False] * 4 + [True]
 
 
 def test_measurements_can_be_disabled() -> None:
@@ -303,11 +279,42 @@ def test_measurements_can_be_disabled() -> None:
         html = path.read_text()
 
     assert '<div id="va-toolbar">' not in html
-    assert "var ENABLE_MEASUREMENTS = false;" in html
-    assert "if (!ENABLE_MEASUREMENTS || !selecting) return;" in html
-    assert "var ENABLE_MEASUREMENTS = false;" in figure.to_html(
-        full_html=False, include_plotlyjs=False,
-    )
+    assert viewer_config(html)["measurements"] is False
+    assert viewer_config(figure.to_html(full_html=False, include_plotlyjs=False))["measurements"] is False
+
+
+def test_html_export_contract() -> None:
+    atoms = Atoms("O2", positions=[[0,0,0],[1,0,0]])
+    title = '</script><script>window.unexpected=true</script> & "atoms"'
+    with patch("view_atoms._in_jupyter", return_value=False):
+        figure = va.view_atoms(atoms, title=title, show_cell=False)
+    document = figure.to_html(div_id="custom-viewer", config={"scrollZoom": False})
+    assert viewer_config(document)["title"].startswith(title)
+    assert "<script>window.unexpected=true</script>" not in document
+    assert 'id="custom-viewer"' in document
+    assert viewer_config(document)["plotlyConfig"]["scrollZoom"] is False
+    fragment = figure.to_html(full_html=False, default_width=500, default_height=400)
+    assert "width:500px;height:400px" in fragment
+    output = io.StringIO()
+    figure.write_html(output)
+    assert viewer_config(output.getvalue())["frames"] == viewer_config(document)["frames"]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "viewer.html"
+        figure.write_html(path)
+        assert path.read_text().startswith("<!DOCTYPE html>")
+    with patch("plotly.graph_objects.Figure.show") as native_show:
+        static_figure = va.view_atoms(atoms)
+        static_figure.show(renderer="json", validate=False)
+        native_show.assert_called_once_with(renderer="json", validate=False)
+    empty = va.view_atoms(Atoms(), show_cell=False)
+    assert viewer_config(empty.to_html())["centre"] == [0,0,0]
+    invalid = va.view_atoms(Atoms("O", positions=[[float("nan"),0,0]]), show_cell=False)
+    try:
+        invalid.to_html()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Non-finite coordinates produced invalid viewer JSON")
 
 
 def test_optimized_paths() -> None:
@@ -517,13 +524,12 @@ def test_optimized_paths() -> None:
             assert "@media (max-width: 600px), (pointer: coarse)" in html
             assert "window.__va_frame_traces" not in html
             assert len(figure.frames) == 0
-            assert len(figure.layout.sliders[0].steps) == 2
+            assert len(figure.layout.sliders) == 0
             returned_html = figure.to_html(
                 full_html=False, include_plotlyjs=False,
             )
-            assert "plotly_sliderchange" in returned_html
-            assert "plotly_buttonclicked" in returned_html
-            assert 'id="va-traj-bar"' not in returned_html
+            assert len(viewer_config(returned_html)["frames"]) == 2
+            assert 'id="va-traj-bar"' in viewer_document(returned_html)
             with patch("view_atoms.webbrowser.open") as browse:
                 figure.show(renderer="browser")
             browser_path = Path(
@@ -533,8 +539,8 @@ def test_optimized_paths() -> None:
                 browser_html = browser_path.read_text()
             finally:
                 browser_path.unlink()
-            assert "plotly_sliderchange" in browser_html
-            assert "plotly_buttonclicked" in browser_html
+            assert len(viewer_config(browser_html)["frames"]) == 2
+            assert 'id="va-play"' in browser_html
 
         trace_calls.clear(); trace_resolutions.clear(); payload_calls.clear()
         va._in_jupyter = lambda: True
@@ -544,15 +550,15 @@ def test_optimized_paths() -> None:
         assert trace_resolutions == [8]
         assert len(payload_calls) == 2
         assert len(figure.frames) == 0
-        assert len(figure.layout.sliders[0].steps) == 2
-        assert "plotly_sliderchange" in notebook_html
-        assert 'id="va-traj-bar"' not in notebook_html
+        assert len(figure.layout.sliders) == 0
+        assert notebook_html.startswith('<iframe')
+        assert 'id="va-traj-bar"' in viewer_document(notebook_html)
         with patch("IPython.display.display") as publish:
             from IPython.core.interactiveshell import InteractiveShell
             InteractiveShell.instance().display_formatter.format(figure)
             displayed_html = publish.call_args.args[0].data
-            assert "plotly_sliderchange" in displayed_html
-            assert "plotly_buttonclicked" in displayed_html
+            assert len(viewer_config(displayed_html)["frames"]) == 2
+            assert displayed_html.startswith('<iframe')
     finally:
         va._build_frame_traces = original_builder
         va._frame_payload = original_payload
@@ -586,14 +592,16 @@ def test_optimized_paths() -> None:
         figure = va.view_atoms(large_frames)
         notebook_html = figure._repr_mimebundle_()["text/html"]
         assert time.perf_counter() - started < 30
-        assert len(figure.layout.sliders[0].steps) == 200
+        assert len(viewer_config(notebook_html)["frames"]) == 200
         assert len(notebook_html) < 100_000_000
     va._in_jupyter = original_jupyter
 
 
 if __name__ == "__main__":
+    test_original_sphere_geometry_and_normals()
     test_element_batched_atoms_and_continuous_playback()
     test_shape_name_grouping_and_initial_visibility()
     test_measurements_can_be_disabled()
+    test_html_export_contract()
     test_optimized_paths()
     print("view_atoms checks passed")

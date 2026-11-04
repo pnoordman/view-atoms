@@ -1,2 +1,4 @@
 .DS_store
 .venv
+node_modules/
+__pycache__/
